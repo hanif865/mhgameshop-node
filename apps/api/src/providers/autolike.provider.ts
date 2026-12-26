@@ -15,9 +15,9 @@ import { logger } from '../utils/logger';
  *
  * Unlike TopupNet/PinBot this is fully synchronous — no callback webhook.
  * `placeLikeOrder` returns a normalized result; the order service decides
- * completion vs refund. It throws only when it could not even get a valid
+ * completion vs hold. It throws only when it could not even get a valid
  * answer (missing key / unresolved player / transport error) so the BullMQ
- * worker retries and finally refunds.
+ * worker retries and finally holds.
  */
 
 export interface LikeResult {
@@ -104,7 +104,7 @@ export async function placeLikeOrder(order: any): Promise<LikeResult> {
   const resolved = res.ok && (nickname !== '' || echoedUid !== '');
 
   if (!resolved) {
-    // ভুল key / ভুল UID / সার্ভার সমস্যা — throw করলে worker রিট্রাই করে, শেষে refund।
+    // ভুল key / ভুল UID / সার্ভার সমস্যা — throw করলে worker রিট্রাই করে, শেষে hold।
     throw new Error(
       `AutoLike API did not resolve player (status ${res.status}): ${JSON.stringify(data)}`,
     );

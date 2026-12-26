@@ -7,7 +7,7 @@ import { logger } from '../utils/logger';
  *
  * UNLIKE topupnet & pinbot, ucbot is SYNCHRONOUS: the delivery result comes
  * back in the HTTP response body, there is NO webhook. So the caller
- * (order.service) completes or refunds the order inline — same shape as the
+ * (order.service) completes or holds the order inline — same shape as the
  * auto-LIKE path, not the topup-webhook path. That's why this provider returns
  * a rich `UcbotResult` the caller acts on, instead of the void/ack surface
  * topupnet.provider / pinbot.provider expose.
@@ -49,14 +49,14 @@ async function conf() {
 
 /**
  * ব্যর্থতার কারণটা ক্ষণস্থায়ী (রিট্রাই করলে ঠিক হতে পারে) নাকি ব্যবসায়িক
- * (রিট্রাই অর্থহীন — এখনই refund)। ক্ষণস্থায়ী হলে true → provider throw করবে,
- * worker রিট্রাই করে শেষে refund করবে।
+ * (রিট্রাই অর্থহীন — এখনই hold)। ক্ষণস্থায়ী হলে true → provider throw করবে,
+ * worker রিট্রাই করে শেষে hold করবে।
  */
 function isTransient(status: number, errText: string): boolean {
   if (status === 429 || status >= 500) return true;
   // ডকে যেগুলো সাময়িক বলা: বট টাইমআউট/অফলাইন, মেইনটেন্যান্স, রেট-লিমিট।
   // এগুলোতে retry করলে ঠিক হতে পারে — তাই throw (worker রিট্রাই)। ব্যবসায়িক
-  // ব্যর্থতা (Invalid UID / স্টক শেষ / due limit) এখানে ধরা পড়বে না → এখনই refund।
+  // ব্যর্থতা (Invalid UID / স্টক শেষ / due limit) এখানে ধরা পড়বে না → এখনই hold।
   return /did not respond|timeout|timed out|try again|temporarily|too many|maintenance|not connected|offline|try later|please retry/i.test(
     errText,
   );
@@ -110,7 +110,7 @@ function orderFields(order: any) {
 
 /**
  * error রেসপন্সকে UcbotResult এ রূপ দিই — ক্ষণস্থায়ী হলে throw (worker রিট্রাই),
- * নইলে ok:false (caller এখনই cancel+refund করবে)।
+ * নইলে ok:false (caller এখনই hold করবে)।
  */
 function handleError(path: string, orderId: number, status: number, data: any): never | UcbotResult {
   const errText = String(data?.error ?? data?.message ?? '').trim() || `HTTP ${status}`;

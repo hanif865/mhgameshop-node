@@ -2,17 +2,27 @@
 
 import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { apiGet, apiPut } from '@/lib/api';
-import { StatusBadge } from '@/components/StatusBadge';
+import { apiGet, apiPost, apiPut } from '@/lib/api';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { StatusBadge, orderStatus } from '@/components/StatusBadge';
 import { money, moneyExact, formatDate } from '@/lib/format';
 import { useToast } from '@/components/ui/Toast';
 
-const STATUSES = ['pending', 'processing', 'autoprocessing', 'completed', 'cancelled', 'hold'];
+// cancelled এখানে নেই — বাতিল হয় আলাদা বোতামে, কারণ সাথে টাকাও ফেরত যায়।
+const STATUSES = [
+  { value: 'pending', label: 'Payment pending' },
+  { value: 'processing', label: 'Processing' },
+  { value: 'autoprocessing', label: 'Auto processing' },
+  { value: 'hold', label: 'Hold' },
+  { value: 'completed', label: 'Completed' },
+];
 
 export default function OrderDetail({ params }: { params: { id: string } }) {
   const toast = useToast();
   const [order, setOrder] = useState<any>(null);
   const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [form, setForm] = useState({ status: '', voucherCode: '', deliveryMessage: '' });
 
   async function load() {
@@ -45,6 +55,16 @@ export default function OrderDetail({ params }: { params: { id: string } }) {
     } else toast.error(res.message || 'Update failed.');
   }
 
+  async function cancel() {
+    setCancelling(true);
+    const res = await apiPost(`/api/admin/orders/${params.id}/cancel`);
+    setCancelling(false);
+    setConfirming(false);
+    if (res.success) toast.success(res.message || 'Order cancelled.');
+    else toast.error(res.message || 'Could not cancel the order.');
+    load();
+  }
+
   if (!order)
     return (
       <div className="flex justify-center py-16 text-slate-300">
@@ -73,7 +93,7 @@ export default function OrderDetail({ params }: { params: { id: string } }) {
     <div>
       <div className="mb-5 flex items-center gap-3">
         <h1 className="text-2xl font-bold text-slate-800">Order #{order.id}</h1>
-        <StatusBadge status={order.status} />
+        <StatusBadge status={orderStatus(order.status)} />
       </div>
 
       <div className="grid gap-5 lg:grid-cols-[1fr_360px]">
@@ -134,17 +154,28 @@ export default function OrderDetail({ params }: { params: { id: string } }) {
 
         <div className="card h-fit p-5">
           <h2 className="mb-3 font-bold text-slate-800">Manage</h2>
+          {order.status === 'hold' && (
+            <div className="mb-3 rounded-lg bg-orange-50 p-3 text-sm text-orange-800">
+              <p className="font-semibold">On hold</p>
+              {order.holdReason && <p className="mt-1 [overflow-wrap:anywhere]">{order.holdReason}</p>}
+              <p className="mt-1">
+                The customer&apos;s money is still with you. Deliver it and set Completed, or cancel to return the money.
+              </p>
+            </div>
+          )}
           <div className="space-y-3">
             <div>
               <label className="label">Status</label>
               <select
                 className="input"
+                disabled={order.status === 'cancelled'}
                 value={form.status}
                 onChange={(e) => setForm({ ...form, status: e.target.value })}
               >
+                {order.status === 'cancelled' && <option value="cancelled">Cancelled</option>}
                 {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
+                  <option key={s.value} value={s.value}>
+                    {s.label}
                   </option>
                 ))}
               </select>
@@ -170,9 +201,32 @@ export default function OrderDetail({ params }: { params: { id: string } }) {
             <button onClick={save} disabled={saving} className="btn-primary w-full">
               {saving ? <Loader2 size={16} className="animate-spin" /> : 'Save Changes'}
             </button>
+            {order.status !== 'cancelled' && (
+              <button
+                onClick={() => setConfirming(true)}
+                className="btn-ghost w-full text-red-600 hover:bg-red-50"
+              >
+                {order.status === 'pending' ? 'Cancel order' : 'Cancel & refund'}
+              </button>
+            )}
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirming}
+        title={`Cancel order #${order.id}?`}
+        message={
+          order.status === 'pending'
+            ? 'This order is not paid, so there is no money to return.'
+            : `${moneyExact(order.amount)} will go back to the customer's wallet. This cannot be undone.` +
+              (order.status === 'completed' ? ' This order is already delivered.' : '')
+        }
+        confirmLabel="Cancel order"
+        loading={cancelling}
+        onConfirm={cancel}
+        onClose={() => setConfirming(false)}
+      />
     </div>
   );
 }

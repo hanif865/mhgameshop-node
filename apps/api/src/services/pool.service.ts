@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { logger } from '../utils/logger';
 import { placePoolOrder } from '../providers/pinbot.provider';
 import { emitOrderStatus } from '../realtime';
+import { holdOrder, providerReason } from './order-hold.service';
 
 /**
  * UC voucher pool fulfilment.
@@ -240,7 +241,7 @@ export async function tryPoolTopup(order: any): Promise<boolean> {
     codes = await reserveCodes(order.id, recipe, multiplier);
   } catch (e) {
     logger.error(`❌ Pool reserve failed (order ${order.id}): ${(e as Error).message}`);
-    throw e; // worker retries / refunds
+    throw e; // worker retries / holds
   }
 
   logger.info(
@@ -249,20 +250,26 @@ export async function tryPoolTopup(order: any): Promise<boolean> {
   );
 
   // এখনো completed নয় — pinbot এর webhook এলে তবেই। নইলে ফেল করলে
-  // webhook "already processed" বলে ফিরে যেত, টাকা ফেরত হত না।
+  // webhook "already processed" বলে ফিরে যেত।
   await prisma.order.update({
     where: { id: order.id },
     data: { status: 'autoprocessing', voucherCode: codes.map((c) => c.code).join(',') },
   });
   await emitOrderStatus(order.id);
 
+  let rejected: string | null = null;
   // Send in batches of 5 (PinBot accepts comma-separated codes).
   for (let i = 0; i < codes.length; i += BATCH) {
     const chunk = codes.slice(i, i + BATCH);
     const suffix = codes.length > BATCH ? `-b${Math.floor(i / BATCH) + 1}` : '';
-    const { ok } = await placePoolOrder(order, chunk.map((c) => c.code), suffix);
-    if (!ok) logger.error(`❌ Pool batch failed (order ${order.id}${suffix})`);
+    const { ok, data } = await placePoolOrder(order, chunk.map((c) => c.code), suffix);
+    if (!ok) {
+      logger.error(`❌ Pool batch failed (order ${order.id}${suffix})`);
+      rejected ??= providerReason(data, 'No answer from the provider.');
+    }
   }
+  // আগের ভাগ এর মধ্যেই completed করে দিয়ে থাকলেও বাকিটা কাস্টমার পায়নি
+  if (rejected) await holdOrder(order.id, rejected, { evenCompleted: codes.length > BATCH });
 
   // পুল কমেছে — দৃশ্যমান স্টকও মিলিয়ে দিই
   await syncAfterPoolChange(recipe);

@@ -13,6 +13,7 @@ import { listSavedAccounts, saveAccount, removeSavedAccount } from '../services/
 import { listUserLikeSubscriptions } from '../services/like-subscription.service';
 import {
   issueApiKey,
+  listPackages,
   resellerConfig,
   sendTestWebhook,
   setWebhook,
@@ -97,8 +98,8 @@ router.get(
   '/orders',
   asyncHandler(async (req, res) => {
     const { page, perPage, skip, take } = parsePagination(req.query);
-    // Hide orders that haven't been paid yet (pending gateway payment).
-    const where = { userId: req.userId!, status: { not: 'pending' as const } };
+    // পেমেন্ট না হওয়া অর্ডারও থাকে — কাস্টমার "Payment pending" দেখে।
+    const where = { userId: req.userId! };
     const [items, total] = await Promise.all([
       prisma.order.findMany({
         where,
@@ -286,6 +287,12 @@ router.get(
 router.post(
   '/reseller-api/key',
   asyncHandler(async (req, res) => ok(res, await issueApiKey(req.userId!), 'API key created.')),
+);
+
+// GET /api/user/reseller-api/packages — সব প্যাকেজের কোড, রিসেলারের নিজের দামে
+router.get(
+  '/reseller-api/packages',
+  asyncHandler(async (req, res) => ok(res, await listPackages(req.userId!))),
 );
 
 // PUT /api/user/reseller-api/webhook

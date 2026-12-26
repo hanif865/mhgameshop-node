@@ -3,7 +3,8 @@ import IORedis from 'ioredis';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
 import { QUEUE_NAME } from './index';
-import { loadOrder, runAutoTopup, cancelAndRefundAutoTopup } from '../services/order.service';
+import { loadOrder, runAutoTopup } from '../services/order.service';
+import { ensureHoldReasonColumn, holdOrder } from '../services/order-hold.service';
 import {
   ensureLikeSubscriptionsTable,
   runDueLikeSubscriptions,
@@ -15,7 +16,7 @@ import {
  * - Processes one job at a time with a rate limit (1 job / second) to avoid
  *   hammering the provider.
  * - Retries up to 3 times (configured on the job); on final failure the order
- *   is cancelled and the customer refunded.
+ *   goes on hold for the admin to look at.
  */
 const connection = new IORedis(env.REDIS_URL, { maxRetriesPerRequest: null });
 
@@ -44,14 +45,17 @@ worker.on('completed', (job) => {
 worker.on('failed', async (job, err) => {
   if (!job) return;
   logger.error(`✗ Auto-topup job ${job.id} failed: ${err.message}`);
-  // Final attempt exhausted → cancel & refund.
+  // Final attempt exhausted → hold.
   if (job.attemptsMade >= (job.opts.attempts ?? 1)) {
-    logger.warn(`Auto-topup exhausted retries for order ${job.data.orderId} — refunding`);
-    await cancelAndRefundAutoTopup(job.data.orderId).catch((e) =>
-      logger.error(`Refund failed: ${e.message}`),
+    logger.warn(`Auto-topup exhausted retries for order ${job.data.orderId} — on hold`);
+    await holdOrder(job.data.orderId, err.message).catch((e) =>
+      logger.error(`Hold failed: ${e.message}`),
     );
   }
 });
+
+// API-র আগে worker চালু হলেও hold-এর কারণ লেখা যাবে
+ensureHoldReasonColumn().catch((e) => logger.error('hold reason column ensure failed: ' + e.message));
 
 logger.info('🛠  Auto-topup worker started');
 

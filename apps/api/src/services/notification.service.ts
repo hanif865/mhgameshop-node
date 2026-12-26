@@ -187,9 +187,10 @@ export async function notifyOrderResult(orderId: number): Promise<void> {
         (codes.length ? `\n\n🎫 <b>আপনার কোড:</b>\n${codes.map((c) => `<code>${c}</code>`).join('\n')}` : '') +
         (order.deliveryMessage ? `\n\n${order.deliveryMessage}` : '');
     } else {
+      const refund = await prisma.transaction.findFirst({ where: { orderId, trxType: 'debit' } });
       msg =
-        `❌ <b>অর্ডার #${order.id} বাতিল</b>\n\n` +
-        `📦 ${pkg}\n💵 ৳${order.amount} আপনার ব্যালান্সে ফেরত দেওয়া হয়েছে।`;
+        `❌ <b>অর্ডার #${order.id} বাতিল</b>\n\n📦 ${pkg}` +
+        (refund ? `\n💵 ৳${order.amount} আপনার ব্যালান্সে ফেরত দেওয়া হয়েছে।` : '');
     }
     await notifyUser(order.userId, msg);
   } catch (e) {

@@ -17,12 +17,12 @@ import type { LikeResult } from './autolike.provider';
  * Success (200): { success:true, data:{ status, PlayerNickname,
  *   LikesbeforeCommand, LikesafterCommand, LikesGivenByAPI, server_name, ... } }
  *   data.status 1 = likes given (counts toward limit);
- *   data.status 2 = no likes given (does NOT count) → cancel+refund.
+ *   data.status 2 = no likes given (does NOT count) → hold.
  * Errors by HTTP code:
- *   429 (DAILY_LIMIT) / 400 (bad params/UID) → business fail: 0 likes, refund
+ *   429 (DAILY_LIMIT) / 400 (bad params/UID) → business fail: 0 likes, hold
  *     now (retrying is pointless — bad UID won't change, limit resets 04:00 BD).
  *   401 (no key) / 403 (invalid-deactivated key or UID blocked) → throw: let the
- *     worker retry+refund and surface the misconfig in the logs.
+ *     worker retry+hold and surface the misconfig in the logs.
  *   500 / 503 (server / upstream / no group) → throw: transient, worker retries.
  */
 
@@ -93,14 +93,14 @@ export async function placeLikeOrder(order: any): Promise<LikeResult> {
   // key URL এ থাকে, body তে নয় — তাই raw লগ করা নিরাপদ ও rule যাচাইয়ে দরকারি।
   logger.info(`📥 UcBot Like response order ${order.id}: ${JSON.stringify(body)}`);
 
-  // ভুল/নিষ্ক্রিয় key বা UID blocked / key না দেওয়া — রিট্রাই করে শেষে refund হোক,
+  // ভুল/নিষ্ক্রিয় key বা UID blocked / key না দেওয়া — রিট্রাই করে শেষে hold হোক,
   // লগে দেখা যাক।
   if (res.status === 401 || res.status === 403) {
     throw new Error(`UcBot Like auth failed (status ${res.status}): ${JSON.stringify(body)}`);
   }
 
   // ডেইলি লিমিট (429) বা বাজে প্যারাম/UID (400) — রিট্রাই অর্থহীন (লিমিট ০৪:০০ BD
-  // তে রিসেট, ভুল UID বদলাবে না)। 0 লাইক ফেরত দিই → order.service cancel+refund।
+  // তে রিসেট, ভুল UID বদলাবে না)। 0 লাইক ফেরত দিই → order.service hold।
   if (res.status === 429 || res.status === 400) {
     return { ok: false, likesGiven: 0, nickname: '', region: '', before: '', after: '', raw: body };
   }
@@ -110,7 +110,7 @@ export async function placeLikeOrder(order: any): Promise<LikeResult> {
 
   // সফল কল: status 1 = লাইক দেওয়া হয়েছে, 2 = কোনো লাইক দেয়নি (লিমিটে গোনা হয় না)।
   // দুটোই ব্যবসায়িক ফলাফল — order.service সিদ্ধান্ত নেবে: likes>0 → complete,
-  // নইলে cancel+refund।
+  // নইলে hold।
   if (body?.success === true && (status === 1 || status === 2)) {
     return {
       ok: status === 1,
@@ -124,7 +124,7 @@ export async function placeLikeOrder(order: any): Promise<LikeResult> {
   }
 
   // 500/503 বা অচেনা রেসপন্স (transport hiccup / HTML error / খালি বডি) — throw,
-  // worker রিট্রাই করবে, শেষে refund।
+  // worker রিট্রাই করবে, শেষে hold।
   throw new Error(
     `UcBot Like unexpected response (status ${res.status}): ${JSON.stringify(body)}`,
   );

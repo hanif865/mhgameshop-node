@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { holdOrder, providerReason } from '../services/order-hold.service';
 import { topupWebhookUrl } from '../utils/topupWebhook';
 import { parsePackage } from './pinbot.provider';
 
@@ -64,7 +65,7 @@ async function postTopup(payload: Record<string, unknown>) {
 // Entry point — mirrors pinbot.provider.placeOrder
 // ---------------------------------------------------------------------------
 export async function placeOrder(order: any, autoVoucher: AutoVoucherLike): Promise<void> {
-  // এরর গিলে ফেলা যাবে না — worker রিট্রাই ও রিফান্ড ওটার উপর ভরসা করে
+  // এরর গিলে ফেলা যাবে না — worker রিট্রাই ও hold ওটার উপর ভরসা করে
   if (autoVoucher) {
     // scope = shell topup; তবু কোনো ভেরিয়েশনে ভুল করে অটো-ভাউচার রিজার্ভ হয়ে
     // গেলে সেটা যেন হারিয়ে না যায় — Nexa UniPin দিয়ে রিডিম করি (একই /topup)।
@@ -108,7 +109,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
 
   // shopCode/package গোপন নয় — নিরাপদে লগ করা যায় (Garena ক্রেডেনশিয়াল পাঠাই না)।
   logger.info(`📤 Nexa shell order ${order.id} → ${JSON.stringify({ ...payload, url: '••••' })}`);
-  // ব্যর্থ হলে throw — worker রিট্রাই করবে, শেষে ক্যান্সেল ও রিফান্ড
+  // ব্যর্থ হলে throw — worker রিট্রাই করবে, শেষে hold
   const { ok, data } = await postTopup(payload);
   if (!accepted(ok, data)) {
     logger.error(`❌ Nexa shell failed order ${order.id}: ${JSON.stringify(data)}`);
@@ -131,10 +132,12 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     if (!accepted(ok, data)) {
       logger.error(`❌ Nexa rejected order ${order.id}: ${JSON.stringify(data)} — rolling back voucher`);
       await rollbackVoucher(order, autoVoucher.id);
+      await holdOrder(order.id, providerReason(data));
     }
   } catch (e) {
     logger.error(`❌ Nexa voucher exception order ${order.id}: ${(e as Error).message}`);
     await rollbackVoucher(order, autoVoucher.id);
+    await holdOrder(order.id, `No answer from the provider: ${(e as Error).message}`);
   }
 }
 

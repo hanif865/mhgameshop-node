@@ -1,17 +1,34 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { ShoppingCart, DollarSign, Clock, Wifi, Eye } from 'lucide-react';
+import Link from 'next/link';
+import { ShoppingCart, Clock, PauseCircle, Wallet, Wifi, Eye } from 'lucide-react';
 import { apiGet } from '@/lib/api';
-import { money, formatDate } from '@/lib/format';
-import { StatusBadge } from '@/components/StatusBadge';
+import { money, moneyExact, formatDate } from '@/lib/format';
+import { StatusBadge, orderStatus } from '@/components/StatusBadge';
 import { useAdminSocket } from '@/lib/socket';
+
+interface SalesPeriod {
+  orders: number;
+  sales: number;
+  profit: number;
+  loss: number;
+  net: number;
+}
+
+const PERIODS = [
+  { key: 'today', label: 'Today' },
+  { key: 'week', label: 'This week', hint: 'from Saturday' },
+  { key: 'month', label: 'This month', hint: 'from the 1st' },
+] as const;
 
 interface Dashboard {
   orders: { today: number; week: number; month: number };
-  revenue: { today: string; month: string; monthProfit: string };
+  sales: { today: SalesPeriod; week: SalesPeriod; month: SalesPeriod };
   users: { total: number; newToday: number; online: number };
   pendingOrders: number;
+  holdOrders: number;
+  unpaidToday: number;
   recentOrders: any[];
 }
 
@@ -29,6 +46,13 @@ export default function DashboardPage() {
   const [guests, setGuests] = useState<number | null>(null);
   const [pending, setPending] = useState<number | null>(null);
   const [who, setWho] = useState<OnlineUser[]>([]);
+  const [failed, setFailed] = useState(false);
+
+  async function loadDashboard() {
+    const res = await apiGet<Dashboard>('/api/admin/dashboard');
+    setFailed(!res.data);
+    if (res.data) setData(res.data);
+  }
 
   async function loadOnline() {
     const res = await apiGet<{ count: number; guests: number; users: OnlineUser[] }>(
@@ -42,7 +66,7 @@ export default function DashboardPage() {
   }
 
   useEffect(() => {
-    apiGet<Dashboard>('/api/admin/dashboard').then((res) => setData(res.data ?? null));
+    loadDashboard();
     loadOnline();
   }, []);
 
@@ -53,32 +77,50 @@ export default function DashboardPage() {
       setGuests(e.guests);
       loadOnline();
     },
-    onPending: setPending,
+    // অর্ডারের অবস্থা বদলালেই এটা আসে — সেল ও hold-এর সংখ্যাও নতুন করে আনি
+    onPending: (count) => {
+      setPending(count);
+      loadDashboard();
+    },
   });
 
-  const cards = [
+  const cards: { label: string; value: number | string; icon: typeof Clock; tone: string; href?: string }[] = [
     { label: "Today's Orders", value: data?.orders.today ?? '—', icon: ShoppingCart, tone: 'bg-primary/10 text-primary-dark' },
-    { label: "Today's Revenue", value: data ? money(data.revenue.today) : '—', icon: DollarSign, tone: 'bg-accent/10 text-accent-dark' },
+    { label: 'Processing', value: pending ?? data?.pendingOrders ?? '—', icon: Clock, tone: 'bg-blue-100 text-blue-700', href: '/orders' },
+    { label: 'On Hold', value: data?.holdOrders ?? '—', icon: PauseCircle, tone: 'bg-orange-100 text-orange-700', href: '/orders?status=hold' },
+    { label: 'Payment Pending Today', value: data?.unpaidToday ?? '—', icon: Wallet, tone: 'bg-slate-100 text-slate-600', href: '/orders?status=pending' },
     { label: 'Online Users', value: online ?? '—', icon: Wifi, tone: 'bg-green-100 text-green-700' },
     { label: 'Guests Now', value: guests ?? '—', icon: Eye, tone: 'bg-purple-100 text-purple-700' },
-    { label: 'Pending Orders', value: pending ?? data?.pendingOrders ?? '—', icon: Clock, tone: 'bg-amber-100 text-amber-700' },
   ];
 
   return (
     <div>
       <h1 className="mb-5 text-2xl font-bold text-slate-800">Dashboard</h1>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+      {failed && (
+        <div role="alert" className="card mb-4 flex items-center justify-between gap-3 p-4 text-sm text-red-600">
+          Could not load the dashboard.
+          <button onClick={loadDashboard} className="btn-ghost">Try again</button>
+        </div>
+      )}
+
+      <section aria-label="Sales and profit" className="mb-4 grid gap-4 md:grid-cols-3">
+        {PERIODS.map((p) => (
+          <SalesCard key={p.key} label={p.label} hint={'hint' in p ? p.hint : undefined} data={data?.sales[p.key]} />
+        ))}
+      </section>
+
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-3">
         {cards.map((c) => (
-          <div key={c.label} className="card flex items-center gap-4 p-5">
-            <span className={`grid h-12 w-12 place-items-center rounded-xl ${c.tone}`}>
+          <CardShell key={c.label} href={c.href}>
+            <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl sm:h-12 sm:w-12 ${c.tone}`}>
               <c.icon size={22} />
             </span>
             <div>
               <p className="text-sm text-slate-400">{c.label}</p>
               <p className="text-xl font-extrabold text-slate-800">{c.value}</p>
             </div>
-          </div>
+          </CardShell>
         ))}
       </div>
 
@@ -135,7 +177,7 @@ export default function DashboardPage() {
                   <td className="td">{o.user?.name ?? '—'}</td>
                   <td className="td">{o.variation?.title ?? o.comboPackage?.title ?? o.product?.title ?? '—'}</td>
                   <td className="td font-semibold">{money(o.amount)}</td>
-                  <td className="td"><StatusBadge status={o.status} /></td>
+                  <td className="td"><StatusBadge status={orderStatus(o.status)} /></td>
                   <td className="td text-slate-400">{formatDate(o.createdAt)}</td>
                 </tr>
               ))}
@@ -148,6 +190,49 @@ export default function DashboardPage() {
           </table>
         </div>
       </div>
+    </div>
+  );
+}
+
+function CardShell({ href, children }: { href?: string; children: React.ReactNode }) {
+  const cls = 'card flex min-w-0 items-center gap-3 p-4 sm:gap-4 sm:p-5';
+  return href ? (
+    <Link href={href} className={`${cls} hover:bg-slate-50`}>{children}</Link>
+  ) : (
+    <div className={cls}>{children}</div>
+  );
+}
+
+/** এক সময়ের মোট সেল, লাভ, লস ও নিট — শুধু completed অর্ডার। */
+function SalesCard({ label, hint, data }: { label: string; hint?: string; data?: SalesPeriod }) {
+  const show = (n?: number) => (n === undefined ? '—' : moneyExact(n));
+  const losing = (data?.net ?? 0) < 0;
+  return (
+    <div className="card p-5">
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 className="font-bold text-slate-800">
+          {label} {hint && <span className="text-xs font-normal text-slate-400">{hint}</span>}
+        </h2>
+        <span className="text-xs text-slate-400">{data?.orders ?? '—'} completed</span>
+      </div>
+      <p className="mt-3 text-sm text-slate-400">Total sales</p>
+      <p className="text-2xl font-extrabold text-slate-800">{show(data?.sales)}</p>
+      <dl className="mt-3 space-y-1 border-t border-slate-100 pt-3 text-sm">
+        <div className="flex justify-between">
+          <dt className="text-slate-400">Profit</dt>
+          <dd className="font-medium text-slate-700">{show(data?.profit)}</dd>
+        </div>
+        <div className="flex justify-between">
+          <dt className="text-slate-400">Loss</dt>
+          <dd className="font-medium text-slate-700">{show(data?.loss)}</dd>
+        </div>
+        <div className="flex justify-between font-bold">
+          <dt className="text-slate-600">{losing ? 'Net loss' : 'Net profit'}</dt>
+          <dd className={losing ? 'text-red-600' : 'text-green-700'}>
+            {data ? moneyExact(Math.abs(data.net)) : '—'}
+          </dd>
+        </div>
+      </dl>
     </div>
   );
 }

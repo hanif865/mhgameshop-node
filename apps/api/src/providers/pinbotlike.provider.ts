@@ -18,10 +18,10 @@ import type { LikeResult } from './autolike.provider';
  * Success (200): { status:1, PlayerNickname, LikesbeforeCommand,
  *                  LikesafterCommand, LikesGivenByAPI, _credits:{...} }
  * Business fail (200, status:0, note:no_limit_deducted) → API auto-refunded its
- *   own credit; we still return likesGiven:0 so the order is cancelled+refunded.
- * Daily limit (429, code:DAILY_LIMIT_EXHAUSTED) → same: 0 likes, refund now
+ *   own credit; we still return likesGiven:0 so the order is put on hold.
+ * Daily limit (429, code:DAILY_LIMIT_EXHAUSTED) → same: 0 likes, hold now
  *   (retrying before midnight is pointless).
- * Auth error (401, code:AUTH_*) → throw: misconfig, let the worker retry+refund
+ * Auth error (401, code:AUTH_*) → throw: misconfig, let the worker retry+hold
  *   and surface it in the logs.
  */
 
@@ -93,14 +93,14 @@ export async function placeLikeOrder(order: any): Promise<LikeResult> {
   logger.info(`📥 PinBot Like response order ${order.id}: ${JSON.stringify(data)}`);
 
   const code = String(data?.code ?? '');
-  // ভুল/মেয়াদোত্তীর্ণ টোকেন — রিট্রাই করে শেষে refund হোক, লগে দেখা যাক।
+  // ভুল/মেয়াদোত্তীর্ণ টোকেন — রিট্রাই করে শেষে hold হোক, লগে দেখা যাক।
   if (res.status === 401 || /AUTH_REQUIRED|INVALID_TOKEN_TYPE|AUTH_FAILED/.test(code)) {
     throw new Error(`PinBot Like auth failed (status ${res.status}): ${JSON.stringify(data)}`);
   }
 
   const status = Number(data?.status);
   // status 1 = সফল, 0 = ব্যর্থ (ডেইলি লিমিট/আগেই ম্যাক্স ইত্যাদি)। দুটোই ব্যবসায়িক
-  // ফলাফল — order.service সিদ্ধান্ত নেবে: likes>0 → complete, নইলে cancel+refund।
+  // ফলাফল — order.service সিদ্ধান্ত নেবে: likes>0 → complete, নইলে hold।
   if (status === 1 || status === 0) {
     return {
       ok: status === 1,

@@ -18,7 +18,7 @@ import * as nexa from './nexa.provider';
  * NB: ucbot is synchronous (no webhook) and does not fit the async
  * placeOrder/placeOrderViaShell/placeComboVoucherOrder surface below, so it is
  * deliberately NOT an impl() branch. order.service checks `activeGateway()` and
- * routes ucbot orders to its own inline complete/refund path.
+ * routes ucbot orders to its own inline complete/hold path.
  */
 
 /** The configured gateway name, normalised. Falls back to 'topupnet'. */

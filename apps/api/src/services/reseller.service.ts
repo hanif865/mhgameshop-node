@@ -8,9 +8,9 @@ import { money } from '../utils/helpers';
 import { assertPublicHttpsUrl, safePost } from '../utils/safePost';
 import {
   addOrder,
-  completeOrderWithWallet,
   finalUnitPrice,
   levelDiscountPercentFor,
+  payOrdersWithWallet,
   processingFeeFor,
 } from './order.service';
 
@@ -41,11 +41,21 @@ export async function ensureResellerTables(): Promise<void> {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       notified_status TEXT,          -- শেষ যে অবস্থা webhook-এ জানানো হয়েছে
       notify_attempts INTEGER NOT NULL DEFAULT 0,
-      next_notify_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      UNIQUE (user_id, reference)
+      next_notify_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`);
   await prisma.$executeRawUnsafe(
     'CREATE INDEX IF NOT EXISTS reseller_orders_created_idx ON reseller_orders (created_at)',
+  );
+  // এক reference-এ একাধিক অর্ডার (রিসেলারের সাজানো প্যাকেজ) — item_no ১, ২, ৩…
+  await prisma.$executeRawUnsafe(
+    `ALTER TABLE reseller_orders ADD COLUMN IF NOT EXISTS item_no INTEGER NOT NULL DEFAULT 1,
+                                 ADD COLUMN IF NOT EXISTS bundle BOOLEAN NOT NULL DEFAULT false`,
+  );
+  await prisma.$executeRawUnsafe(
+    'CREATE UNIQUE INDEX IF NOT EXISTS reseller_orders_item_key ON reseller_orders (user_id, reference, item_no)',
+  );
+  await prisma.$executeRawUnsafe(
+    'ALTER TABLE reseller_orders DROP CONSTRAINT IF EXISTS reseller_orders_user_id_reference_key',
   );
   await prisma.$executeRawUnsafe(
     'ALTER TABLE reseller_api ADD COLUMN IF NOT EXISTS processing_fee NUMERIC(16,2) NOT NULL DEFAULT 0',
@@ -324,15 +334,19 @@ export interface ResellerOrder {
   created_at: Date;
 }
 
-export async function findResellerOrder(
-  userId: number,
-  by: { orderId: number } | { reference: string },
-): Promise<ResellerOrder | null> {
-  const match =
-    'orderId' in by ? Prisma.sql`order_id = ${by.orderId}` : Prisma.sql`reference = ${by.reference}`;
-  const [link] = await prisma.$queryRaw<{ reference: string; order_id: number | null }[]>`
-    SELECT reference, order_id FROM reseller_orders WHERE user_id = ${userId} AND ${match}`;
-  if (!link?.order_id) return null;
+/** রিসেলারের সাজানো প্যাকেজ: এক reference, ভেতরে একাধিক অর্ডার। */
+export interface ResellerBundle {
+  reference: string;
+  status: 'processing' | 'completed' | 'partial' | 'cancelled';
+  amount: number;
+  processing_fee: number;
+  items: ResellerOrder[];
+}
+
+export async function findResellerOrder(userId: number, orderId: number): Promise<ResellerOrder | null> {
+  const [link] = await prisma.$queryRaw<{ reference: string; order_id: number }[]>`
+    SELECT reference, order_id FROM reseller_orders WHERE user_id = ${userId} AND order_id = ${orderId}`;
+  if (!link) return null;
   const o = await prisma.order.findUnique({
     where: { id: link.order_id },
     include: { product: true, variation: true, comboPackage: true },
@@ -366,94 +380,170 @@ export async function findResellerOrder(
   };
 }
 
+interface OrderLink {
+  item_no: number;
+  bundle: boolean;
+  order_id: number | null;
+}
+
+const linksOf = (userId: number, reference: string) => prisma.$queryRaw<OrderLink[]>`
+  SELECT item_no, bundle, order_id FROM reseller_orders
+   WHERE user_id = ${userId} AND reference = ${reference} ORDER BY item_no`;
+
+function bundleStatus(items: ResellerOrder[]): ResellerBundle['status'] {
+  if (items.some((i) => i.status === 'processing')) return 'processing';
+  if (items.every((i) => i.status === 'completed')) return 'completed';
+  return items.every((i) => i.status === 'cancelled') ? 'cancelled' : 'partial';
+}
+
+/** একটা অর্ডার বা সাজানো প্যাকেজ, যেভাবে পাঠানো হয়েছিল। এখনো তৈরি হচ্ছে এমন হলে null। */
+export async function findByReference(
+  userId: number,
+  reference: string,
+): Promise<ResellerOrder | ResellerBundle | null> {
+  const links = await linksOf(userId, reference);
+  if (links.length === 0 || links.some((l) => l.order_id === null)) return null;
+  const found = await Promise.all(links.map((l) => findResellerOrder(userId, l.order_id!)));
+  const items = found.filter((o): o is ResellerOrder => o !== null);
+  if (items.length === 0) return null;
+  if (!links[0].bundle) return items[0];
+  const sum = (key: 'amount' | 'processing_fee') => Number(money(items.reduce((n, i) => n + i[key], 0)));
+  return {
+    reference,
+    status: bundleStatus(items),
+    amount: sum('amount'),
+    processing_fee: sum('processing_fee'),
+    items,
+  };
+}
+
 export interface PlaceOrderInput {
   reference: string;
-  packageId: string;
-  quantity: number;
+  items: { packageId: string; quantity: number }[]; // প্রতিটা থেকে একটা আলাদা অর্ডার
+  bundle: boolean;
   accountInfo: Record<string, string>;
 }
 
+type Placed = { order: ResellerOrder | ResellerBundle; duplicate: boolean };
+
 /** একই reference যতবারই আসুক, অর্ডার ও টাকা কাটা একবারই। */
-export async function placeResellerOrder(
-  userId: number,
-  input: PlaceOrderInput,
-): Promise<{ order: ResellerOrder; duplicate: boolean }> {
+export async function placeResellerOrder(userId: number, input: PlaceOrderInput): Promise<Placed> {
   const { reference } = input;
-  const existing = await findResellerOrder(userId, { reference });
-  if (existing) return { order: await settle(userId, existing.order_id), duplicate: true };
+  if (await findByReference(userId, reference)) return settle(userId, reference);
 
-  const product = await productOfPackage(input.packageId);
-  if (product.type !== 'voucher' && input.quantity !== 1) {
-    throw new HttpError(422, 'quantity must be 1 for this package. Send one order per top-up.');
-  }
-  const accountInfo: Record<string, string> = {};
-  for (const f of fieldsFor(product)) {
-    const value = input.accountInfo[f.key];
-    if (value) accountInfo[f.key] = value;
-    else if (f.required) throw new HttpError(422, `account_info.${f.key} is required.`);
-  }
-
-  // reference দখল। অর্ডার তৈরির আগেই সার্ভার বন্ধ হয়ে গিয়ে থাকলে ২ মিনিট পর আবার নেওয়া যায়।
-  const claimed = await prisma.$executeRaw`
-    INSERT INTO reseller_orders (user_id, reference) VALUES (${userId}, ${reference})
-    ON CONFLICT (user_id, reference) DO UPDATE SET created_at = now()
-     WHERE reseller_orders.order_id IS NULL AND reseller_orders.created_at < now() - interval '2 minutes'`;
-  if (claimed === 0) {
-    const other = await findResellerOrder(userId, { reference });
-    if (other) return { order: other, duplicate: true };
+  const items = await Promise.all(
+    input.items.map(async (item) => ({ ...item, accountInfo: await accountInfoFor(item, input.accountInfo) })),
+  );
+  const rowIds = await claimReference(userId, input);
+  if (!rowIds) {
+    if (await findByReference(userId, reference)) return settle(userId, reference);
     throw new HttpError(409, 'This reference is already being processed. Try again in a moment.');
   }
 
-  let orderId: number | null = null;
+  // আগে সব অর্ডার তৈরি (pending), তারপর সবগুলোর টাকা একসাথে — তাই অর্ধেক অর্ডার হয় না।
+  const orderIds: number[] = [];
   try {
-    await addOrder({
-      userId,
-      variationId: input.packageId,
-      paymentMethod: 'wallet',
-      accountInfo,
-      quantity: input.quantity,
-      source: 'api',
-      onCreated: async (id) => {
-        const linked = await prisma.$executeRaw`
-          UPDATE reseller_orders SET order_id = ${id}
-           WHERE user_id = ${userId} AND reference = ${reference} AND order_id IS NULL`;
-        if (linked === 0) throw new HttpError(409, 'This reference is already being processed.');
-        orderId = id;
-      },
-    });
-  } catch (e) {
-    if (orderId === null) {
-      await prisma.$executeRaw`
-        DELETE FROM reseller_orders
-         WHERE user_id = ${userId} AND reference = ${reference} AND order_id IS NULL`;
-      throw e;
+    for (const [i, item] of items.entries()) {
+      await addOrder({
+        userId,
+        variationId: item.packageId,
+        paymentMethod: 'wallet',
+        accountInfo: item.accountInfo,
+        quantity: item.quantity,
+        source: 'api',
+        deferPayment: true,
+        onCreated: async (id) => {
+          orderIds.push(id);
+          const linked = await prisma.$executeRaw`
+            UPDATE reseller_orders SET order_id = ${id} WHERE id = ${rowIds[i]} AND order_id IS NULL`;
+          if (linked === 0) throw new HttpError(409, 'This reference is already being processed.');
+        },
+      });
     }
-    await dropIfUnpaid(orderId, e);
+  } catch (e) {
+    await prisma.order.deleteMany({ where: { id: { in: orderIds }, status: 'pending' } });
+    await prisma.$executeRaw`
+      DELETE FROM reseller_orders WHERE id IN (${Prisma.join(rowIds)}) AND order_id IS NULL`;
+    throw e;
   }
-  const order = await findResellerOrder(userId, { reference });
+  await payOrdersWithWallet(orderIds).catch((e) => dropIfUnpaid(orderIds, e));
+  const order = await findByReference(userId, reference);
   if (!order) throw new HttpError(409, 'Order was not paid. Send it again.');
   return { order, duplicate: false };
 }
 
+/** প্যাকেজটা যাচাই করে, আর তার যেসব তথ্য লাগে শুধু সেগুলো নেয়। */
+async function accountInfoFor(
+  item: { packageId: string; quantity: number },
+  given: Record<string, string>,
+): Promise<Record<string, string>> {
+  const product = await productOfPackage(item.packageId);
+  if (product.type !== 'voucher' && item.quantity !== 1) {
+    throw new HttpError(422, 'quantity must be 1 for a top-up. To send it twice, list the package twice in items.');
+  }
+  const accountInfo: Record<string, string> = {};
+  for (const f of fieldsFor(product)) {
+    const value = given[f.key];
+    if (value) accountInfo[f.key] = value;
+    else if (f.required) throw new HttpError(422, `account_info.${f.key} is required.`);
+  }
+  return accountInfo;
+}
+
+/**
+ * reference দখল করে প্রতিটা অর্ডারের জন্য একটা সারি বানায়; অন্য কেউ আগে নিলে null।
+ * অর্ডার তৈরির মাঝপথে সার্ভার বন্ধ হয়ে গিয়ে থাকলে (কোনো সারিতে অর্ডার নেই, মানে টাকাও
+ * কাটা হয়নি) ২ মিনিট পর আগেরগুলো মুছে আবার নেওয়া যায়।
+ */
+async function claimReference(userId: number, input: PlaceOrderInput): Promise<number[] | null> {
+  const { reference } = input;
+  return prisma.$transaction(async (tx) => {
+    const stale = await tx.$queryRaw<{ id: number; order_id: number | null }[]>`
+      SELECT id, order_id FROM reseller_orders
+       WHERE user_id = ${userId} AND reference = ${reference}
+         AND created_at < now() - interval '2 minutes' FOR UPDATE`;
+    if (stale.some((r) => r.order_id === null)) {
+      const orders = stale.flatMap((r) => r.order_id ?? []);
+      await tx.order.deleteMany({ where: { id: { in: orders }, status: 'pending' } });
+      await tx.$executeRaw`
+        DELETE FROM reseller_orders WHERE id IN (${Prisma.join(stale.map((r) => r.id))}) AND order_id IS NULL`;
+    }
+    const rows = input.items.map(
+      (_, i) => Prisma.sql`(${userId}::int, ${reference}, ${i + 1}::int, ${input.bundle})`,
+    );
+    // প্রথম সারিটাই তালা; সেটা পেলে বাকিগুলোও ফাঁকা।
+    const taken = await tx.$queryRaw<{ id: number }[]>`
+      INSERT INTO reseller_orders (user_id, reference, item_no, bundle) VALUES ${rows[0]}
+      ON CONFLICT (user_id, reference, item_no) DO NOTHING RETURNING id`;
+    if (taken.length === 0) return null;
+    if (rows.length === 1) return [taken[0].id];
+    const rest = await tx.$queryRaw<{ id: number; item_no: number }[]>`
+      INSERT INTO reseller_orders (user_id, reference, item_no, bundle) VALUES ${Prisma.join(rows.slice(1))}
+      RETURNING id, item_no`;
+    return [taken[0].id, ...rest.sort((a, b) => a.item_no - b.item_no).map((r) => r.id)];
+  });
+}
+
 /** আগের অনুরোধ টাকা কাটার আগেই থেমে গিয়ে থাকলে শেষ করে, তারপর অর্ডারের অবস্থা দেয়। */
-async function settle(userId: number, orderId: number): Promise<ResellerOrder> {
-  await completeOrderWithWallet(orderId, 'wallet').catch((e) => dropIfUnpaid(orderId, e));
-  const order = await findResellerOrder(userId, { orderId });
+async function settle(userId: number, reference: string): Promise<Placed> {
+  const ids = (await linksOf(userId, reference)).flatMap((l) => l.order_id ?? []);
+  if (ids.length > 0) await payOrdersWithWallet(ids).catch((e) => dropIfUnpaid(ids, e));
+  const order = await findByReference(userId, reference);
   if (!order) throw new HttpError(409, 'Order was not paid. Send it again.');
-  return order;
+  return { order, duplicate: true };
 }
 
 /**
  * টাকা কাটা না হলে অর্ডার মুছে ত্রুটিটা জানাই (reference-ও মুক্ত হয়, টাকা ভরে আবার
  * পাঠানো যায়)। টাকা কাটা হয়ে গেলে অর্ডার বৈধ — রিসেলারকে ত্রুটি নয়, অবস্থা জানাই।
  */
-async function dropIfUnpaid(orderId: number, error: unknown): Promise<void> {
-  const { count } = await prisma.order.deleteMany({ where: { id: orderId, status: 'pending' } });
+async function dropIfUnpaid(orderIds: number[], error: unknown): Promise<void> {
+  const { count } = await prisma.order.deleteMany({ where: { id: { in: orderIds }, status: 'pending' } });
   if (count > 0) {
     const poor = error instanceof HttpError && error.message === 'Insufficient balance.';
     throw poor ? new HttpError(402, 'Insufficient balance.') : error;
   }
-  logger.error(`Reseller order ${orderId}: error after payment: ${(error as Error).message}`);
+  logger.error(`Reseller orders ${orderIds.join(', ')}: error after payment: ${(error as Error).message}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +612,8 @@ interface DueWebhook {
   id: number;
   user_id: number;
   order_id: number;
+  reference: string;
+  bundle: boolean;
   notify_attempts: number;
 }
 
@@ -543,7 +635,7 @@ export async function deliverDueWebhooks(): Promise<void> {
           AND r.next_notify_at <= now()
         ORDER BY r.next_notify_at LIMIT 20
           FOR UPDATE OF r SKIP LOCKED)
-    RETURNING id, user_id, order_id, notify_attempts`;
+    RETURNING id, user_id, order_id, reference, bundle, notify_attempts`;
   await Promise.all(due.map(deliverOne));
 }
 
@@ -552,10 +644,13 @@ async function deliverOne(job: DueWebhook): Promise<void> {
   try {
     const [config, order] = await Promise.all([
       resellerConfig(job.user_id),
-      findResellerOrder(job.user_id, { orderId: job.order_id }),
+      findResellerOrder(job.user_id, job.order_id),
     ]);
     if (!config.webhook_url || !config.webhook_secret || !order) return;
-    const code = await postWebhook(config.webhook_url, config.webhook_secret, `order.${order.status}`, order);
+    const [event, data] = job.bundle
+      ? ['bundle.updated', await findByReference(job.user_id, job.reference)]
+      : [`order.${order.status}`, order];
+    const code = await postWebhook(config.webhook_url, config.webhook_secret, event, data);
     if (code >= 200 && code < 300) {
       await prisma.$executeRaw`
         UPDATE reseller_orders SET notified_status = ${order.status}, notify_attempts = 0,

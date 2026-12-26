@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { Eye } from 'lucide-react';
 import { apiGet, pageData } from '@/lib/api';
 import { DataTable, type Column } from '@/components/DataTable';
-import { StatusBadge } from '@/components/StatusBadge';
+import { StatusBadge, orderStatus } from '@/components/StatusBadge';
 import { money, formatDate } from '@/lib/format';
 
 interface Order {
@@ -21,11 +22,21 @@ interface Order {
 }
 
 export default function OrdersPage() {
+  return (
+    <Suspense>
+      <Orders />
+    </Suspense>
+  );
+}
+
+function Orders() {
+  // ড্যাশবোর্ডের কার্ড থেকে ?status=hold নিয়ে আসে
+  const params = useSearchParams();
   const [rows, setRows] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
-  const [status, setStatus] = useState('');
+  const [status, setStatus] = useState(params.get('status') ?? '');
   const [search, setSearch] = useState('');
 
   async function load() {
@@ -65,7 +76,7 @@ export default function OrdersPage() {
       },
     },
     { key: 'amount', label: 'Amount', render: (r) => money(r.amount) },
-    { key: 'status', label: 'Status', render: (r) => <StatusBadge status={r.status} /> },
+    { key: 'status', label: 'Status', render: (r) => <StatusBadge status={orderStatus(r.status)} /> },
     { key: 'date', label: 'Date', render: (r) => formatDate(r.createdAt) },
     {
       key: 'actions',
@@ -105,7 +116,7 @@ export default function OrdersPage() {
             },
             options: [
               { value: '', label: 'All statuses' },
-              { value: 'pending', label: 'Pending' },
+              { value: 'pending', label: 'Payment pending' },
               { value: 'processing', label: 'Processing' },
               { value: 'autoprocessing', label: 'Auto Processing' },
               { value: 'completed', label: 'Completed' },

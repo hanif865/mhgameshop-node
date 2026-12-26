@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { holdOrder, providerReason } from '../services/order-hold.service';
 import { topupWebhookUrl } from '../utils/topupWebhook';
 
 /**
@@ -51,6 +52,7 @@ export async function placeOrder(order: any, autoVoucher: AutoVoucherLike): Prom
       await placeOrderViaShell(order);
     } else {
       logger.warn(`⚠️ No voucher and no shell for order ${order.id}`);
+      await holdOrder(order.id, 'No voucher and no shell account for this package.');
     }
   } catch (e) {
     logger.error(`❌ TopupNet placeOrder error (order ${order.id}): ${(e as Error).message}`);
@@ -78,10 +80,12 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     if (!ok || data?.status !== 'success') {
       logger.error(`❌ TopupNet failed order ${order.id} — rolling back voucher`);
       await rollbackVoucher(order, autoVoucher.id);
+      await holdOrder(order.id, providerReason(data));
     }
   } catch (e) {
     logger.error(`❌ TopupNet UniPin exception order ${order.id}: ${(e as Error).message}`);
     await rollbackVoucher(order, autoVoucher.id);
+    await holdOrder(order.id, `No answer from the provider: ${(e as Error).message}`);
   }
 }
 
@@ -94,6 +98,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
 
   if (!shell) {
     logger.error(`❌ Shell not found for order ${order.id}`);
+    await holdOrder(order.id, 'Shell account not found.');
     return;
   }
 
@@ -101,6 +106,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
   const pkg = order.variation?.providerProductId ?? '';
   if (!pkg) {
     logger.error(`❌ Shell topup: provider_product_id missing (order ${order.id})`);
+    await holdOrder(order.id, 'Package code is missing.');
     return;
   }
 
@@ -122,9 +128,11 @@ export async function placeOrderViaShell(order: any): Promise<void> {
     const { ok, data } = await postOrder(baseUrl, apiKey, payload);
     if (!ok || data?.status !== 'success') {
       logger.error(`❌ TopupNet Shell failed order ${order.id}: ${JSON.stringify(data)}`);
+      await holdOrder(order.id, providerReason(data));
     }
   } catch (e) {
     logger.error(`❌ TopupNet Shell exception order ${order.id}: ${(e as Error).message}`);
+    await holdOrder(order.id, `No answer from the provider: ${(e as Error).message}`);
   }
 }
 

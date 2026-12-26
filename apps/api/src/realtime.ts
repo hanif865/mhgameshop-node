@@ -38,13 +38,13 @@ export async function emitOrderStatus(orderId: number): Promise<void> {
   }
 }
 
-/** Push the live pending-orders count to all admins. */
+/** Push the live count of paid orders still being worked on to all admins. */
 export async function emitPendingCount(): Promise<void> {
   const io = getIO();
   if (!io) return;
   try {
     const count = await prisma.order.count({
-      where: { status: { in: ['pending', 'processing', 'autoprocessing'] } },
+      where: { status: { in: ['processing', 'autoprocessing'] } },
     });
     io.to('admins').emit('orders:pending', { count });
   } catch (e) {

@@ -9,6 +9,7 @@ import { API_URL } from '@/lib/config';
 import { moneyExact } from '@/lib/format';
 import { useToast } from '@/components/ui/Toast';
 import { ResellerDocs } from '@/components/user/ResellerDocs';
+import { ResellerPackages } from '@/components/user/ResellerPackages';
 
 interface Config {
   key_hint: string | null;
@@ -262,6 +263,8 @@ export default function ResellerApiPage() {
           <CopyField label="Webhook secret" value={config.webhook_secret} />
         )}
       </section>
+
+      <ResellerPackages />
 
       <ResellerDocs />
     </div>

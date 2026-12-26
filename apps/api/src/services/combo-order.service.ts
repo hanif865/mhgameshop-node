@@ -1,8 +1,8 @@
 import { prisma } from '../config/database';
 import { logger } from '../utils/logger';
 import { placeComboVoucherOrder } from '../providers/topup';
-import { refundOrder } from './order.service';
-import { tryPoolTopup, restorePoolCodes } from './pool.service';
+import { holdOrder } from './order-hold.service';
+import { tryPoolTopup } from './pool.service';
 import { emitOrderStatus } from '../realtime';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -26,7 +26,7 @@ export async function processComboTopup(order: any): Promise<void> {
 
   if (items.length === 0) {
     logger.error(`Combo: no items found (combo ${order.comboPackageId})`);
-    await prisma.order.update({ where: { id: order.id }, data: { status: 'processing' } });
+    await holdOrder(order.id, 'This combo has no items set up.');
     return;
   }
 
@@ -104,49 +104,21 @@ export async function maybeFinalize(orderId: number): Promise<void> {
   const pending = items.filter((i) => i.status === 'pending').length;
   if (pending > 0) return; // still waiting on webhooks
 
-  const success = items.filter((i) => i.status === 'success').length;
-
-  if (success === items.length) {
-    await prisma.order.update({ where: { id: orderId }, data: { status: 'completed' } });
-    logger.info(`✅ Combo order ${orderId} completed (${success}/${items.length})`);
-  } else if (success === 0) {
-    // Everything failed — cancel and refund the whole order.
-    await cancelAndRefund(orderId);
-  } else {
-    // Partial success — hold for manual review.
-    await prisma.order.update({ where: { id: orderId }, data: { status: 'processing' } });
-    logger.warn(`⚠️ Combo order ${orderId} partial (${success}/${items.length}) → processing`);
+  const failed = items.filter((i) => i.status !== 'success');
+  if (failed.length > 0) {
+    await holdOrder(
+      orderId,
+      `${failed.length} of ${items.length} items failed: ${failed[0].responseContent ?? 'no reason'}`,
+    );
+    return;
   }
-  await emitOrderStatus(orderId);
-}
 
-/**
- * Cancel a combo order: release reserved vouchers, refund the wallet, and mark
- * the order cancelled.
- */
-export async function cancelAndRefund(orderId: number): Promise<void> {
-  const order = await prisma.order.findUnique({ where: { id: orderId } });
-  if (!order) return;
-  // দুটো সাব-আইটেম একসাথে ব্যর্থ হলেও একবারই রিফান্ড; বাতিল আর রিফান্ড একসাথে হয়।
-  const cancelled = await prisma.$transaction(async (tx) => {
-    const { count } = await tx.order.updateMany({
-      where: { id: orderId, status: { not: 'cancelled' } },
-      data: { status: 'cancelled' },
-    });
-    if (count > 0) await refundOrder(tx, order);
-    return count > 0;
+  // hold-এর পরে বাকি সব সফল হলেও completed; অ্যাডমিন বাতিল করে থাকলে নয়।
+  const { count } = await prisma.order.updateMany({
+    where: { id: orderId, status: { in: ['processing', 'autoprocessing', 'hold'] } },
+    data: { status: 'completed' },
   });
-  if (!cancelled) return;
-
-  // পুল থেকে নেওয়া কোড থাকলে সেগুলো ফেরত দিই
-  await restorePoolCodes(orderId);
-
-  // Release any reserved combo vouchers.
-  await prisma.comboPackageVoucher.updateMany({
-    where: { orderId },
-    data: { status: 'available', orderId: null },
-  });
-
+  if (count === 0) return;
+  logger.info(`✅ Combo order ${orderId} completed (${items.length} items)`);
   await emitOrderStatus(orderId);
-  logger.warn(`⚠️ Combo order ${orderId} cancelled & refunded`);
 }

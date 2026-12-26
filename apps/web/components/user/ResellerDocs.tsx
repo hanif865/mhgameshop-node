@@ -16,6 +16,7 @@ const SECTIONS = [
   ['docs-balance', 'Balance'],
   ['docs-products', 'Products'],
   ['docs-order', 'Place an order'],
+  ['docs-bundle', 'Make your own package'],
   ['docs-check', 'Check an order'],
   ['docs-webhook', 'Webhook'],
   ['docs-errors', 'Errors'],
@@ -74,6 +75,30 @@ const ANSWER = `{
   }
 }`;
 
+const BUNDLE = `{
+  "reference": "MYSHOP-1003",
+  "items": [
+    { "package_id": "11" },
+    { "package_id": "12" }
+  ],
+  "account_info": { "player_id": "123456789" }
+}`;
+
+const BUNDLE_ANSWER = `{
+  "success": true,
+  "duplicate": false,
+  "data": {
+    "reference": "MYSHOP-1003",
+    "status": "processing",
+    "amount": 61,
+    "processing_fee": 1,
+    "items": [
+      { "order_id": 556, "package_id": "11", "package": "25 Diamond", "status": "completed", ... },
+      { "order_id": 557, "package_id": "12", "package": "50 Diamond", "status": "processing", ... }
+    ]
+  }
+}`;
+
 const WEBHOOK = `{
   "event": "order.completed",
   "data": {
@@ -96,7 +121,13 @@ if (!hash_equals($expected, $signature) || abs(time() - (int) $timestamp) > 300)
 }
 
 $event = json_decode($raw, true);
-// Find your order by $event['data']['reference'] and update it
+$order = $event['data'];
+// Find your order by $order['reference'], then use $order['status'].
+// Voucher codes: one package has them in $order, your own package in each item.
+$codes = [];
+foreach ($order['items'] ?? [$order] as $item) {
+    $codes = array_merge($codes, $item['voucher_codes'] ?? []);
+}
 http_response_code(200);`;
 
 const ORDER_PHP = `<?php
@@ -271,7 +302,10 @@ export function ResellerDocs() {
           <b>amount</b> is the total taken from your wallet: price × quantity + processing_fee. The fee is charged
           once per order and is returned with the rest if the order is cancelled.
         </p>
-        <p>Always read status: a new order can already be cancelled in the first answer.</p>
+        <p>
+          If a delivery fails, the order stays processing while we check it. We then deliver it, or cancel it and
+          return the money.
+        </p>
         <p className="rounded-xl bg-amber-50 p-3 text-amber-900">
           <b>If a request times out,</b> send it again with the same reference. You get the existing order back
           (&quot;duplicate&quot;: true) and are never charged twice. Do not create a new reference for the same
@@ -279,18 +313,48 @@ export function ResellerDocs() {
         </p>
       </Section>
 
+      <Section id="docs-bundle">
+        <p>
+          Combine several of our packages into one of yours. Example: our 25 Diamond (code 11) and 50 Diamond
+          (code 12) become your 75 Diamond package. When your customer has paid, send both codes in{' '}
+          <b>items</b> instead of package_id. We create one order for each code. All codes are in{' '}
+          <a href="#codes" className="font-semibold text-primary-dark underline">Package codes</a>.
+        </p>
+        <Code title="POST /orders (body)">{BUNDLE}</Code>
+        <Code title="Answer (each item has all the order fields)">{BUNDLE_ANSWER}</Code>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>1 to 10 items. To send the same top-up twice, list its code twice. Vouchers can use quantity.</li>
+          <li>
+            The money for all items is taken together. If your balance is too low or one package is not
+            available, no order is created and nothing is charged.
+          </li>
+          <li>account_info is shared by all items. The processing fee is charged for each item.</li>
+        </ul>
+        <Table
+          head={['Status', 'Meaning']}
+          rows={[
+            ['processing', 'At least one item is still being delivered'],
+            ['completed', 'Every item is delivered'],
+            ['partial', 'Some items were delivered. The money for the cancelled ones is returned'],
+            ['cancelled', 'No item was delivered. All the money is returned'],
+          ]}
+        />
+      </Section>
+
       <Section id="docs-check">
         <Endpoint>{'GET /orders/{order_id}'}</Endpoint>
         <Endpoint>GET /orders?reference=MYSHOP-1001</Endpoint>
         <p>
-          The answer has the same data as a new order. Without a webhook, check every 10–30 seconds.
+          The answer has the same data as a new order. For your own package, use the reference. Without a webhook, check every 10–30 seconds.
         </p>
       </Section>
 
       <Section id="docs-webhook">
         <p>
           Save your https:// address above. We POST to it when an order is completed or cancelled. Events:
-          order.completed, order.cancelled and test.
+          order.completed, order.cancelled and test. For your own package the event is bundle.updated: we send it
+          each time one of its items is finished, with the whole package. It is done when status is not
+          processing.
         </p>
         <Code title="What we send (data is the full order)">{WEBHOOK}</Code>
         <ul className="list-disc space-y-1 pl-5">

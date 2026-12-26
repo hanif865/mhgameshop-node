@@ -13,10 +13,11 @@ import {
   type LikeSubPackage,
 } from './like-subscription.service';
 import { topupToUid, indoTopup, buyUcCodes } from '../providers/ucbot.provider';
-import { tryPoolTopup, tryPoolVoucherSale, restorePoolCodes, poolStockFor } from './pool.service';
+import { tryPoolTopup, tryPoolVoucherSale, poolStockFor } from './pool.service';
 import { createPayment } from '../providers/uddoktapay.provider';
 import { lockTransactionId } from '../utils/paymentLock';
 import { newOrder } from './notification.service';
+import { holdOrder } from './order-hold.service';
 import { processComboTopup } from './combo-order.service';
 import { enqueueAutoTopup } from '../queue';
 import { emitOrderStatus } from '../realtime';
@@ -177,6 +178,8 @@ export interface AddOrderInput {
   // অর্ডার তৈরি হওয়ার পর, টাকা কাটার আগে ডাকা হয় (রিসেলার API-র reference বাঁধতে)।
   // throw করলে টাকা কাটা হয় না।
   onCreated?: ((orderId: number) => Promise<void>) | null;
+  // true হলে অর্ডার শুধু তৈরি হয় (pending) — টাকা কাটা payOrdersWithWallet()-এ।
+  deferPayment?: boolean;
   // Facebook CAPI ম্যাচ-সিগন্যাল — অর্ডার তৈরির সময় ধরা (ঐচ্ছিক; বট-অর্ডারে থাকে না)।
   tracking?: FbTracking | null;
 }
@@ -195,14 +198,15 @@ export async function addOrder(input: AddOrderInput): Promise<AddOrderResult> {
   const source = input.source ?? 'web';
   const tracking = input.tracking ?? null;
   const onCreated = input.onCreated ?? null;
+  const deferPayment = input.deferPayment ?? false;
 
   // নির্দিষ্ট UID-গুলোর মাসে-একবার লিমিট (normal + combo — dispatch-এর আগেই চেক)
   await assertUidTopupAllowed(input.accountInfo);
 
   if (input.variationId.startsWith('combo-')) {
-    return addComboOrder({ ...input, quantity, source, tracking, onCreated });
+    return addComboOrder({ ...input, quantity, source, tracking, onCreated, deferPayment });
   }
-  return addNormalOrder({ ...input, quantity, source, tracking, onCreated });
+  return addNormalOrder({ ...input, quantity, source, tracking, onCreated, deferPayment });
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +249,7 @@ async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderR
   const price = finalUnitPrice(basePrice, buyRate, levelPercent, flat);
   const fee = await processingFeeFor(input.userId);
   const amount = price * input.quantity + fee;
-  const profit = money(Math.max(amount - buyRate * input.quantity, 0));
+  const profit = money(amount - buyRate * input.quantity);
 
   const accountInfo = ACCOUNT_INFO_TYPES.includes(variation.product.type)
     ? (input.accountInfo as Prisma.InputJsonValue)
@@ -271,6 +275,7 @@ async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderR
   await storeFbContext(order.id, input.tracking);
   await saveProcessingFee(order.id, fee);
   await input.onCreated?.(order.id);
+  if (input.deferPayment) return { order_id: order.id };
 
   return finalizePayment(order, input.paymentMethod);
 }
@@ -300,7 +305,7 @@ async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderRe
   const price = finalUnitPrice(basePrice, buyRate, levelPercent, flat);
   const fee = await processingFeeFor(input.userId);
   const amount = price * input.quantity + fee;
-  const profit = money(Math.max(amount - buyRate * input.quantity, 0));
+  const profit = money(amount - buyRate * input.quantity);
 
   const order = await prisma.order.create({
     data: {
@@ -323,6 +328,7 @@ async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderRe
   await storeFbContext(order.id, input.tracking);
   await saveProcessingFee(order.id, fee);
   await input.onCreated?.(order.id);
+  if (input.deferPayment) return { order_id: order.id };
 
   return finalizePayment(order, input.paymentMethod);
 }
@@ -334,12 +340,8 @@ async function finalizePayment(
   order: any,
   paymentMethod: string,
 ): Promise<AddOrderResult> {
-  const s = await gs();
-
   if (paymentMethod === 'wallet') {
-    // ওয়ালেট বন্ধ থাকলে চুপচাপ গেটওয়েতে না পাঠিয়ে স্পষ্ট করে জানাই।
-    if (!s.bool('wallet')) throw new HttpError(422, 'ওয়ালেট পেমেন্ট এখন বন্ধ আছে।');
-    await completeOrderWithWallet(order.id, 'wallet');
+    await payOrdersWithWallet([order.id]);
     return { order_id: order.id };
   }
 
@@ -360,47 +362,58 @@ async function finalizePayment(
 }
 
 // ---------------------------------------------------------------------------
-// completeOrderWithWallet — deduct balance & fulfil
+// payOrdersWithWallet — deduct balance & fulfil
 // ---------------------------------------------------------------------------
-export async function completeOrderWithWallet(
-  orderId: number,
-  paymentMethod: string,
-): Promise<void> {
-  const order = await loadOrder(orderId);
-  if (!order) throw new HttpError(404, 'Order not found.');
-  if (order.status !== 'pending') return;
+/**
+ * একজনের এক বা একাধিক pending অর্ডারের টাকা একসাথে কাটে — হয় সবগুলো, নয় একটাও না।
+ * আগেই টাকা কাটা হয়ে থাকলে কিছু করে না।
+ */
+export async function payOrdersWithWallet(orderIds: number[]): Promise<void> {
+  const found = await Promise.all(orderIds.map(loadOrder));
+  const orders = found.filter((o): o is NonNullable<typeof o> => o !== null);
+  if (orders.length === 0 || orders.length !== orderIds.length) throw new HttpError(404, 'Order not found.');
+  if (orders.every((o) => o.status !== 'pending')) return;
+  // ওয়ালেট বন্ধ থাকলে চুপচাপ গেটওয়েতে না পাঠিয়ে স্পষ্ট করে জানাই।
+  if (!(await gs()).bool('wallet')) throw new HttpError(422, 'ওয়ালেট পেমেন্ট এখন বন্ধ আছে।');
+
+  const userId: number = orders[0].userId;
+  const total = orders.reduce((sum, o) => sum.plus(o.amount), new Prisma.Decimal(0));
 
   // অর্ডার claim ও ব্যালেন্স কাটা — দুটোই শর্তসহ এক UPDATE-এ। আগে "পড়ে তারপর কাটা"
   // হত, তাই একসাথে কয়েকটা অর্ডার দিলে ব্যালেন্স মাইনাসে যেতে পারত।
   const claimed = await prisma.$transaction(async (tx) => {
     const claim = await tx.order.updateMany({
-      where: { id: order.id, status: 'pending' },
+      where: { id: { in: orderIds }, userId, status: 'pending' },
       data: { status: 'processing' },
     });
     if (claim.count === 0) return false;
+    if (claim.count !== orders.length) throw new HttpError(409, 'Some orders are already paid.');
 
     const paid = await tx.user.updateMany({
-      where: { id: order.userId, balance: { gte: order.amount } },
-      data: { balance: { decrement: order.amount } },
+      where: { id: userId, balance: { gte: total } },
+      data: { balance: { decrement: total } },
     });
     if (paid.count === 0) throw new HttpError(422, 'Insufficient balance.');
 
-    await tx.transaction.create({
-      data: {
-        userId: order.userId,
-        orderId: order.id,
-        trxType: 'credit',
-        amount: order.amount,
-        paymentMethod,
+    await tx.transaction.createMany({
+      data: orders.map((o) => ({
+        userId,
+        orderId: o.id,
+        trxType: 'credit' as const,
+        amount: o.amount,
+        paymentMethod: 'wallet',
         transactionId: strRandom(),
-        remarks: `Order #${order.id} via wallet`,
-      },
+        remarks: `Order #${o.id} via wallet`,
+      })),
     });
     return true;
   });
   if (!claimed) return;
 
-  await fulfilOrder(order);
+  // একটার ডেলিভারিতে সমস্যা হলেও বাকিগুলো চলবে।
+  const results = await Promise.allSettled(orders.map(fulfilOrder));
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
 }
 
 // ---------------------------------------------------------------------------
@@ -477,13 +490,13 @@ async function fulfilOrder(order: any): Promise<void> {
   const isVoucher = order.product.type === 'voucher';
 
   if (isVoucher) {
-    // কোড হাতে দেওয়ার পরেই completed হয়। স্টক কম পড়লে বা কিছু ভাঙলে টাকা ফেরত —
+    // কোড হাতে দেওয়ার পরেই completed হয়। স্টক কম পড়লে বা কিছু ভাঙলে hold —
     // নইলে টাকা কেটে কোড ছাড়াই অর্ডার completed থেকে যেত।
     try {
       await deliverVouchers(order);
     } catch (e) {
-      logger.error(`❌ Voucher delivery failed (order ${order.id}): ${(e as Error).message} — refunding`);
-      if (await refundVoucherOrder(order)) await restorePoolCodes(order.id);
+      logger.error(`❌ Voucher delivery failed (order ${order.id}): ${(e as Error).message}`);
+      await holdOrder(order.id, (e as Error).message);
     }
   } else {
     await prisma.order.update({ where: { id: order.id }, data: { status: 'processing' } });
@@ -542,21 +555,21 @@ export async function deliverVouchers(order: any): Promise<void> {
 /**
  * Live UC-code voucher sale via ucbot /api/uc (no stored codes, no UID).
  *
- * কোড না পেলে অর্ডার cancelled করে টাকা ফেরত দিই।
+ * কোড না পেলে অর্ডার hold-এ রাখি।
  */
 async function deliverUcbotVouchers(order: any): Promise<void> {
   let result;
   try {
     result = await buyUcCodes(order);
   } catch (e) {
-    logger.error(`❌ UCBot voucher buy error (order ${order.id}): ${(e as Error).message} — refunding`);
-    await refundVoucherOrder(order);
+    logger.error(`❌ UCBot voucher buy error (order ${order.id}): ${(e as Error).message}`);
+    await holdOrder(order.id, (e as Error).message);
     return;
   }
 
   if (!result.ok || !result.codes?.length) {
-    logger.warn(`⚠️ UCBot voucher buy delivered 0 (order ${order.id}): ${result.message} — refunding`);
-    await refundVoucherOrder(order);
+    logger.warn(`⚠️ UCBot voucher buy delivered 0 (order ${order.id}): ${result.message}`);
+    await holdOrder(order.id, result.message);
     return;
   }
 
@@ -574,20 +587,6 @@ async function deliverUcbotVouchers(order: any): Promise<void> {
   await emitOrderStatus(order.id);
 }
 
-/** কোড না পাওয়া ভাউচার অর্ডার একবারই বাতিল ও রিফান্ড করে। এই কলেই হলে true। */
-async function refundVoucherOrder(order: any): Promise<boolean> {
-  const cancelled = await prisma.$transaction(async (tx) => {
-    const { count } = await tx.order.updateMany({
-      where: { id: order.id, status: 'processing' },
-      data: { status: 'cancelled' },
-    });
-    if (count > 0) await refundOrder(tx, order);
-    return count > 0;
-  });
-  if (cancelled) await emitOrderStatus(order.id);
-  return cancelled;
-}
-
 // ---------------------------------------------------------------------------
 // Auto topup — dispatched to the BullMQ worker (falls back to inline).
 // ---------------------------------------------------------------------------
@@ -599,14 +598,18 @@ export async function processAutoTopup(order: any): Promise<void> {
     await runAutoTopup(order);
   } catch (e) {
     logger.error(`❌ Auto topup (inline) error (order ${order.id}): ${(e as Error).message}`);
+    await holdOrder(order.id, (e as Error).message);
   }
 }
 
 /**
  * The actual automatic FreeFire/UniPin delivery. Throws on failure so the
- * worker can retry; on the final failure the worker refunds the order.
+ * worker can retry; on the final failure the worker puts the order on hold.
  */
 export async function runAutoTopup(order: any): Promise<void> {
+  // রিট্রাইয়ের মাঝে অ্যাডমিন বাতিল (রিফান্ড) বা hold হয়ে গেলে আর পাঠাই না।
+  if (order.status !== 'processing' && order.status !== 'autoprocessing') return;
+
   // Auto-like has its own synchronous path (no voucher/shell/webhook).
   if (order.product.type === 'autolike') return runAutoLike(order);
 
@@ -635,7 +638,7 @@ export async function runAutoTopup(order: any): Promise<void> {
   // UC-পুলে রেসিপি থাকলে সেখান থেকেই ফুলফিল হবে (gateway-নিরপেক্ষ, তাই আগে)
   if (await tryPoolTopup(order)) return;
 
-  // ucbot synchronous — নিজস্ব inline complete/refund পথে যায় (webhook নেই)
+  // ucbot synchronous — নিজস্ব inline complete/hold পথে যায় (webhook নেই)
   if (gateway === 'ucbot') return runUcbotTopup(order);
 
   const autoVoucher = await prisma.autoVoucher.findFirst({
@@ -649,7 +652,7 @@ export async function runAutoTopup(order: any): Promise<void> {
 
   if (!autoVoucher && !isShellOrder) {
     // চুপ করে return করলে অর্ডার processing এ ঝুলে থাকত আর টাকা আটকে
-    // যেত। throw করলে worker রিট্রাই করে, শেষে ক্যান্সেল ও রিফান্ড হয়।
+    // যেত। throw করলে worker রিট্রাই করে, শেষে hold হয়।
     logger.error(`❌ Auto topup: ভাউচারও নেই, প্যাকেজ কোডও নেই (order ${order.id})`);
     throw new Error('এই প্যাকেজে প্রোভাইডার কোড বসানো নেই।');
   }
@@ -681,8 +684,8 @@ export async function runAutoTopup(order: any): Promise<void> {
 /**
  * Auto-like delivery (Free Fire). Gateway (amartopupbd | pinbot) is chosen by
  * the `like_gateway` setting inside providers/like.ts. Synchronous: call the API,
- * complete on success, cancel+refund when 0 likes were given. Throwing here
- * makes the worker retry and finally refund (transient / misconfig cases).
+ * complete on success, hold when 0 likes were given. Throwing here
+ * makes the worker retry and finally hold (transient / misconfig cases).
  */
 async function runAutoLike(order: any): Promise<void> {
   // providerProductId "<likes>x<days>" হলে এটা সাবস্ক্রিপশন প্যাকেজ (মাসিক/সাপ্তাহিক)।
@@ -692,10 +695,10 @@ async function runAutoLike(order: any): Promise<void> {
   const result = await placeLikeOrder(order);
 
   // সফলভাবে কল হলো কিন্তু 0 লাইক (প্লেয়ার আজকের লিমিটে / আগেই ম্যাক্স) —
-  // রিট্রাই অর্থহীন ও API quota নষ্ট করে, তাই এখানেই cancel + refund।
+  // রিট্রাই অর্থহীন ও API quota নষ্ট করে, তাই এখানেই hold।
   if (result.likesGiven <= 0) {
-    logger.warn(`⚠️ AutoLike: 0 likes given (order ${order.id}) — cancelling & refunding`);
-    await cancelAndRefundAutoTopup(order.id);
+    logger.warn(`⚠️ AutoLike: 0 likes given (order ${order.id})`);
+    await holdOrder(order.id, '0 likes given (daily limit reached or wrong UID).');
     return;
   }
 
@@ -715,15 +718,15 @@ async function runAutoLike(order: any): Promise<void> {
 /**
  * Auto-like SUBSCRIPTION শুরু (মাসিক/সাপ্তাহিক প্যাকেজ)। day-1 এর লাইক এখনই যায়,
  * বাকি দিনগুলো like-subscription.service এর scheduler ফিক্সড সময়ে পাঠায়।
- * day-1 এ 0 লাইক (ভুল UID) → cancel+refund (one-shot auto-like এর মতোই)।
- * startLikeSubscription throw করলে worker রিট্রাই করে, শেষে refund।
+ * day-1 এ 0 লাইক (ভুল UID) → hold (one-shot auto-like এর মতোই)।
+ * startLikeSubscription throw করলে worker রিট্রাই করে, শেষে hold।
  */
 async function runLikeSub(order: any, pkg: LikeSubPackage): Promise<void> {
   const res = await startLikeSubscription(order, pkg);
 
   if (!res.ok) {
-    logger.warn(`⚠️ LikeSub day-1: 0 likes (order ${order.id}) — cancelling & refunding`);
-    await cancelAndRefundAutoTopup(order.id);
+    logger.warn(`⚠️ LikeSub day-1: 0 likes (order ${order.id})`);
+    await holdOrder(order.id, 'Like subscription: 0 likes on day 1 (wrong UID?).');
     return;
   }
 
@@ -743,8 +746,8 @@ async function runLikeSub(order: any, pkg: LikeSubPackage): Promise<void> {
 /**
  * ucbot top-up delivery (global UID or Indonesia). Synchronous like auto-like:
  * the result is in the HTTP response, there is NO webhook. So we complete on
- * success and cancel+refund when nothing was delivered. A thrown error (transient
- * / misconfig) bubbles to the worker, which retries and finally refunds.
+ * success and hold when nothing was delivered. A thrown error (transient
+ * / misconfig) bubbles to the worker, which retries and finally holds.
  *
  * Global vs Indonesia is chosen by the variation's `provider` column:
  * 'indo' → /api/indo, anything else → /api/topup.
@@ -756,10 +759,10 @@ async function runUcbotTopup(order: any): Promise<void> {
   const isIndo = String(order.variation?.provider ?? '').trim().toLowerCase() === 'indo';
   const result = isIndo ? await indoTopup(order) : await topupToUid(order);
 
-  // কিছুই ডেলিভার হয়নি — রিট্রাই অর্থহীন (ভুল UID / স্টক শেষ ইত্যাদি), এখনই refund।
+  // কিছুই ডেলিভার হয়নি — রিট্রাই অর্থহীন (ভুল UID / স্টক শেষ ইত্যাদি), এখনই hold।
   if (!result.ok) {
-    logger.warn(`⚠️ UCBot topup delivered 0 (order ${order.id}): ${result.message} — refunding`);
-    await cancelAndRefundAutoTopup(order.id);
+    logger.warn(`⚠️ UCBot topup delivered 0 (order ${order.id}): ${result.message}`);
+    await holdOrder(order.id, result.message);
     return;
   }
 
@@ -771,43 +774,10 @@ async function runUcbotTopup(order: any): Promise<void> {
   await emitOrderStatus(order.id);
 }
 
-/** Cancel an auto-topup order and refund the customer (used by the worker). */
-export async function cancelAndRefundAutoTopup(orderId: number): Promise<void> {
-  await restorePoolCodes(orderId); // পুল থেকে নেওয়া কোড থাকলে ফেরত দিই
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: { product: true },
-  });
-  if (!order || order.status === 'cancelled') return;
-
-  // Release any reserved auto voucher.
-  await prisma.autoVoucher.updateMany({
-    where: { orderId },
-    data: { status: 'available', orderId: null },
-  });
-
-  // autolike: fulfilOrder এ কমানো ভ্যারিয়েশন স্টক ফেরত দিই (ভাউচার/পুল নেই বলে
-  // উপরের release গুলো no-op; শুধু স্টকটাই ফেরত দেওয়ার আছে)।
-  if (order.product?.type === 'autolike' && order.variationId) {
-    await prisma.variation.update({
-      where: { id: order.variationId },
-      data: { stock: { increment: 1 } },
-    });
-  }
-
-  await prisma.order.update({ where: { id: orderId }, data: { status: 'cancelled' } });
-  await cancelOrder(order);
-  await emitOrderStatus(orderId);
-}
-
 // ---------------------------------------------------------------------------
-// cancelOrder — refund the wallet
+// refundOrder — put the money back in the wallet
 // ---------------------------------------------------------------------------
-export async function cancelOrder(order: any): Promise<void> {
-  await prisma.$transaction((tx) => refundOrder(tx, order));
-}
-
-/** cancelOrder-এর কাজ, কিন্তু কলারের ট্রানজ্যাকশনের ভেতরে। */
+/** কলারের ট্রানজ্যাকশনের ভেতরে চলে, যাতে বাতিল আর রিফান্ড একসাথে হয়। */
 export async function refundOrder(tx: Prisma.TransactionClient, order: any): Promise<void> {
   await tx.user.update({
     where: { id: order.userId },

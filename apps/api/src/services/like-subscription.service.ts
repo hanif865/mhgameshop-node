@@ -117,9 +117,9 @@ export interface StartResult {
 /**
  * অর্ডার থেকে সাবস্ক্রিপশন চালু করি: day-1 এর লাইক এখনই পাঠাই।
  * - placeLikeOrder throw করলে (misconfig/transient) সেটা bubble হয় → worker
- *   রিট্রাই করে, শেষে অর্ডার refund (runAutoLike/worker এর মতোই)।
+ *   রিট্রাই করে, শেষে অর্ডার hold (runAutoLike/worker এর মতোই)।
  * - day-1 এ 0 লাইক (ভুল UID ইত্যাদি) → ok:false, কোনো row বসাই না; কলার
- *   অর্ডার cancel+refund করবে।
+ *   অর্ডার hold করবে।
  * - সফল হলে row বসাই (days_sent=1) ও পরের দিনের সময় শিডিউল করি।
  */
 export async function startLikeSubscription(

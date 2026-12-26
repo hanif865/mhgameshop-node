@@ -24,6 +24,7 @@ type Mods = {
   prisma: typeof import('../config/database').prisma;
   svc: typeof import('./reseller.service');
   orders: typeof import('./order.service');
+  hold: typeof import('./order-hold.service');
 };
 let m: Mods;
 let server: http.Server;
@@ -51,8 +52,10 @@ async function call(method: string, path: string, body?: unknown, apiKey: string
   return { status: res.status, json: (await res.json()) as any };
 }
 
-async function admin(method: string, path: string, body?: unknown) {
-  const res = await fetch(`${root}/admin${path}`, {
+const orderAdmin = (method: string, path: string, body?: unknown) => admin(method, path, body, '/order-admin');
+
+async function admin(method: string, path: string, body?: unknown, at = '/admin') {
+  const res = await fetch(`${root}${at}${path}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
@@ -62,6 +65,11 @@ async function admin(method: string, path: string, body?: unknown) {
 
 const setPricing = (processing_fee: number, prices: { variation_id: number; price: number | null }[] = []) =>
   admin('PUT', `/${reseller}/pricing`, { processing_fee, prices });
+
+async function refundHeld() {
+  const held = await m.prisma.order.findMany({ where: { status: 'hold' } });
+  for (const o of held) await m.hold.cancelAndRefundOrder(o.id);
+}
 
 const balance = async () =>
   Number((await m.prisma.user.findUniqueOrThrow({ where: { id: reseller } })).balance);
@@ -77,9 +85,11 @@ before(async () => {
   const { prisma } = await import('../config/database');
   const svc = await import('./reseller.service');
   const orders = await import('./order.service');
-  m = { prisma, svc, orders };
+  const hold = await import('./order-hold.service');
+  m = { prisma, svc, orders, hold };
 
   await orders.ensureTelegramDiscountColumn();
+  await hold.ensureHoldReasonColumn();
   await svc.ensureResellerTables();
   // এই টেবিলগুলো প্রোডাকশনে হাতে বানানো, কোডে CREATE নেই।
   await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS user_prices (
@@ -98,6 +108,8 @@ before(async () => {
   app.use('/api/v1', router);
   // অ্যাডমিন লগইন যাচাই routes/admin/index.ts-এ; এখানে শুধু রাউটটা পরীক্ষা করি।
   app.use('/admin', (await import('../routes/admin/resellers')).default);
+  app.use('/order-admin', (await import('../routes/admin/orders')).default);
+  app.use('/api/webhook', (await import('../routes/webhook')).default);
   app.use(errorHandler);
   server = app.listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
@@ -135,7 +147,7 @@ beforeEach(async () => {
   hookStatus = 200;
   await prisma.$executeRawUnsafe(
     `TRUNCATE users, categories, products, variations, vouchers, orders, transactions, settings,
-     user_prices, pack_recipes, voucher_pool, reseller_api, reseller_orders RESTART IDENTITY CASCADE`,
+     auto_vouchers, user_prices, pack_recipes, voucher_pool, reseller_api, reseller_orders RESTART IDENTITY CASCADE`,
   );
   await prisma.setting.create({ data: { key: 'wallet', value: '1' } });
   const { clearSettingsCache } = await import('../utils/settings');
@@ -349,7 +361,7 @@ test('কম্বো প্যাকেজও অর্ডার করা য�
 
 // ---- ভাউচার ডেলিভারি ----
 
-test('একসাথে অর্ডার এলে একই কোড দুজন পায় না, স্টকের বেশি হলে টাকা ফেরত', async () => {
+test('একসাথে অর্ডার এলে একই কোড দুজন পায় না, স্টকের বেশিগুলো hold হয়', async () => {
   const rs = await Promise.all(
     Array.from({ length: 6 }, (_, i) =>
       call('POST', '/orders', { reference: `VC-${i}`, package_id: String(voucherPack) }),
@@ -357,11 +369,14 @@ test('একসাথে অর্ডার এলে একই কোড দু
   );
   const codes = rs.flatMap((r) => r.json.data?.voucher_codes ?? []);
   assert.deepEqual([...codes].sort(), ['AAA-1', 'BBB-2', 'CCC-3']);
-  assert.equal(await balance(), 700);
   assert.equal(await m.prisma.order.count({ where: { status: 'completed' } }), 3);
+  // কিছু অনুরোধ অর্ডার হওয়ার আগেই স্টক-শেষ বলে ফেরে; যেগুলোর টাকা কেটেছে সেগুলো hold
+  const held = await m.prisma.order.count({ where: { status: 'hold' } });
+  assert.equal(await m.prisma.order.count(), 3 + held);
+  assert.equal(await balance(), 700 - 100 * held);
 });
 
-test('পুলের কোড ফুরিয়ে গেলে টাকা ফেরত যায়', async () => {
+test('পুলের কোড ফুরিয়ে গেলে hold হয়, বাতিল করলে টাকা ফেরত যায়', async () => {
   await m.prisma.$executeRaw`INSERT INTO pack_recipes (variation_id, uc, qty) VALUES (${voucherPack}, 80, 1)`;
   await m.prisma.$executeRaw`INSERT INTO voucher_pool (uc, code) VALUES (80, 'POOL-1')`;
   const rs = await Promise.all(
@@ -370,6 +385,8 @@ test('পুলের কোড ফুরিয়ে গেলে টাকা 
     ),
   );
   assert.deepEqual(rs.flatMap((r) => r.json.data?.voucher_codes ?? []), ['POOL-1']);
+  assert.equal(await m.prisma.order.count({ where: { status: 'cancelled' } }), 0);
+  await refundHeld();
   assert.equal(await balance(), 900);
 });
 
@@ -396,7 +413,7 @@ test('ফি না বসালে কিছু কাটে না', async () 
   assert.equal(r.json.data.processing_fee, 0);
 });
 
-test('অর্ডার বাতিল হলে ফি-ও ফেরত যায়', async () => {
+test('অর্ডার বাতিল করলে ফি-ও ফেরত যায়', async () => {
   await setPricing(0.5);
   await m.prisma.$executeRaw`INSERT INTO pack_recipes (variation_id, uc, qty) VALUES (${voucherPack}, 80, 1)`;
   await m.prisma.$executeRaw`INSERT INTO voucher_pool (uc, code) VALUES (80, 'POOL-1')`;
@@ -405,6 +422,7 @@ test('অর্ডার বাতিল হলে ফি-ও ফেরত য�
       call('POST', '/orders', { reference: `FR-${i}`, package_id: String(voucherPack) }),
     ),
   );
+  await refundHeld();
   assert.equal(await balance(), 899.5);
 });
 
@@ -497,6 +515,173 @@ test('একাধিক কম্বোতেও প্রতিটার ক�
   assert.equal(Number((await m.prisma.order.findFirstOrThrow()).profit), 60);
 });
 
+// ---- hold, বাতিল ও পেমেন্ট ----
+
+async function paidTopup(status: 'processing' | 'autoprocessing' = 'autoprocessing') {
+  const { order_id } = await m.orders.addOrder({
+    userId: reseller, variationId: String(topupPack), paymentMethod: 'wallet', accountInfo: { player_id: '1' },
+  });
+  await m.prisma.order.update({ where: { id: order_id }, data: { status } });
+  return order_id;
+}
+const statusOf = async (id: number) =>
+  (await m.prisma.order.findUniqueOrThrow({ where: { id } })).status as string;
+
+async function providerSays(rawId: number | string, status: string, message = '') {
+  const { topupWebhookUrl } = await import('../utils/topupWebhook');
+  const res = await fetch(root + new URL(topupWebhookUrl(rawId)).pathname, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderid: String(rawId), status, message }),
+  });
+  assert.equal(res.status, 200);
+}
+
+test('টপআপ API ব্যর্থ বললে hold হয়, cancel বা টাকা ফেরত নয়', async () => {
+  const id = await paidTopup();
+  await providerSays(id, 'failed', 'Invalid Player ID');
+  assert.equal(await statusOf(id), 'hold');
+  assert.equal(await balance(), 920);
+  const { json } = await orderAdmin('GET', `/${id}`);
+  assert.equal(json.data.holdReason, 'Invalid Player ID');
+});
+
+test('hold-এ থাকা অর্ডারের সফল ফল পরে এলে completed হয়', async () => {
+  const id = await paidTopup();
+  await providerSays(id, 'failed', 'timeout');
+  await providerSays(id, 'success');
+  assert.equal(await statusOf(id), 'completed');
+});
+
+test('ভাগ হওয়া অর্ডারের এক ভাগ ব্যর্থ হলে অন্য ভাগের সফল ফলে completed হয় না', async () => {
+  const id = await paidTopup();
+  await providerSays(`${id}-b1`, 'failed', 'Consumed Voucher');
+  await providerSays(`${id}-b2`, 'success');
+  assert.equal(await statusOf(id), 'hold');
+});
+
+test('সব চেষ্টা শেষ হলে hold হয়, কিন্তু শেষ হয়ে যাওয়া অর্ডার বদলায় না', async () => {
+  const a = await paidTopup('processing');
+  assert.equal(await m.hold.holdOrder(a, 'PinBot: down'), true);
+  assert.equal(await statusOf(a), 'hold');
+  const b = await paidTopup();
+  await providerSays(b, 'success');
+  assert.equal(await m.hold.holdOrder(b, 'late error'), false);
+  assert.equal(await statusOf(b), 'completed');
+});
+
+test('অ্যাডমিন hold অর্ডার বাতিল করলে টাকা একবারই ফেরত যায়', async () => {
+  const id = await paidTopup();
+  await m.hold.holdOrder(id, 'x');
+  const rs = await Promise.all([1, 2, 3].map(() => orderAdmin('POST', `/${id}/cancel`)));
+  assert.equal(rs.filter((r) => r.status === 200).length, 1);
+  assert.equal(await statusOf(id), 'cancelled');
+  assert.equal(await balance(), 1000);
+});
+
+test('পেমেন্ট না হওয়া অর্ডার pending থাকে, বাতিল করলে টাকা যোগ হয় না', async () => {
+  await m.prisma.user.update({ where: { id: reseller }, data: { balance: 10 } });
+  await assert.rejects(
+    m.orders.addOrder({ userId: reseller, variationId: String(topupPack), paymentMethod: 'wallet', accountInfo: { player_id: '1' } }),
+  );
+  const o = await m.prisma.order.findFirstOrThrow();
+  assert.equal(o.status, 'pending');
+  assert.equal((await orderAdmin('POST', `/${o.id}/cancel`)).status, 200);
+  assert.equal(await balance(), 10);
+});
+
+test('স্ট্যাটাস তালিকা থেকে cancelled করে টাকা আটকে রাখা যায় না', async () => {
+  const id = await paidTopup();
+  assert.equal((await orderAdmin('PUT', `/${id}`, { status: 'cancelled' })).status, 422);
+  assert.equal(await statusOf(id), 'autoprocessing');
+});
+
+test('বিক্রি হওয়া ভাউচারের অর্ডার বাতিল করলেও দেওয়া কোড স্টকে ফেরে না', async () => {
+  await m.prisma.$executeRaw`INSERT INTO pack_recipes (variation_id, uc, qty) VALUES (${voucherPack}, 80, 1)`;
+  await m.prisma.$executeRaw`INSERT INTO voucher_pool (uc, code) VALUES (80, 'POOL-1')`;
+  const r = await call('POST', '/orders', { reference: 'RF-1', package_id: String(voucherPack) });
+  assert.equal(r.json.data.status, 'completed');
+  await m.hold.cancelAndRefundOrder(r.json.data.order_id);
+  const [row] = await m.prisma.$queryRaw<{ status: string }[]>`SELECT status FROM voucher_pool`;
+  assert.equal(row.status, 'sold');
+  assert.equal(await balance(), 1000);
+});
+
+test('প্রোভাইডার সাথে সাথে না করলে hold হয়, ভাউচার আবার ব্যবহার করা যায়', async () => {
+  const provider = http.createServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ status: 'failed', message: 'Plan expired' }));
+  });
+  provider.listen(0, '127.0.0.1');
+  await new Promise((r) => provider.once('listening', r));
+  const url = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+  try {
+    await m.prisma.setting.createMany({
+      data: [
+        { key: 'enable_auto_topup', value: '1' },
+        { key: 'topup_gateway', value: 'pinbot' },
+        { key: 'pinbot_api_key', value: 'test' },
+        { key: 'pinbot_base_url', value: url },
+      ],
+    });
+    await (await import('../utils/settings')).clearSettingsCache();
+    await m.prisma.variation.update({ where: { id: topupPack }, data: { automatic: true } });
+    await m.prisma.autoVoucher.create({ data: { variationId: topupPack, code: 'AUTO-1' } as any });
+    const id = await paidTopup('processing');
+    await m.orders.runAutoTopup(await m.orders.loadOrder(id));
+    assert.equal(await statusOf(id), 'hold');
+    assert.equal(await balance(), 920);
+    assert.match((await orderAdmin('GET', `/${id}`)).json.data.holdReason, /Plan expired/);
+    assert.equal(await m.prisma.autoVoucher.count({ where: { status: 'available' } }), 1);
+  } finally {
+    provider.close();
+  }
+});
+
+test('কম্বোর সব অংশ ব্যর্থ হলে hold হয়', async () => {
+  const product = await m.prisma.product.findUniqueOrThrow({ where: { slug: 'ff' } });
+  const combo = await m.prisma.comboPackage.create({
+    data: { productId: product.id, title: 'Combo', price: 150, buyRate: 120, stock: 5 },
+  });
+  await m.prisma.comboPackageItem.create({ data: { comboPackageId: combo.id, title: 'A', quantity: 1 } as any });
+  const { order_id } = await m.orders.addOrder({
+    userId: reseller, variationId: `combo-${combo.id}`, paymentMethod: 'wallet', accountInfo: { player_id: '1' },
+  });
+  assert.equal(await statusOf(order_id), 'hold');
+  assert.equal(await balance(), 850);
+});
+
+// ---- ড্যাশবোর্ড ----
+
+test('দিন, সপ্তাহ ও মাস বাংলাদেশের সময়ে শুরু হয়', async () => {
+  const { periodStarts } = await import('./sales.service');
+  // রবিবার ২৭ ডিসেম্বর ২০২৬, ঢাকায় রাত ২টা (UTC-তে তখনো ২৬ তারিখ)
+  const p = periodStarts(new Date('2026-12-26T20:00:00Z'));
+  assert.equal(p.today.toISOString(), '2026-12-26T18:00:00.000Z');
+  assert.equal(p.week.toISOString(), '2026-12-25T18:00:00.000Z'); // শনিবার
+  assert.equal(p.month.toISOString(), '2026-11-30T18:00:00.000Z');
+});
+
+test('সেল ও লাভ-লসে শুধু completed অর্ডার, সময় অনুযায়ী ধরা হয়', async () => {
+  const { salesSummary } = await import('./sales.service');
+  const now = new Date('2026-12-23T06:00:00Z'); // বুধবার দুপুর
+  const add = (createdAt: string, amount: number, profit: number, status = 'completed') =>
+    m.prisma.order.create({
+      data: { userId: reseller, amount, profit, status: status as any, quantity: 1, trackId: createdAt + amount, createdAt: new Date(createdAt) } as any,
+    });
+  await add('2026-12-23T01:00:00Z', 100, 10); // আজ
+  await add('2026-12-23T02:00:00Z', 50, -20); // আজ, লসে
+  await add('2026-12-23T03:00:00Z', 999, 99, 'hold');
+  await add('2026-12-23T03:00:00Z', 998, 99, 'cancelled');
+  await add('2026-12-20T06:00:00Z', 200, 30); // এই সপ্তাহে
+  await add('2026-12-05T06:00:00Z', 400, 40); // এই মাসে
+  await add('2026-11-20T06:00:00Z', 800, 80); // আগের মাসে
+  const s = await salesSummary(now);
+  assert.deepEqual([s.today.orders, s.today.sales, s.today.profit, s.today.loss, s.today.net], [2, 150, 10, 20, -10]);
+  assert.deepEqual([s.week.orders, s.week.sales, s.week.net], [3, 350, 20]);
+  assert.deepEqual([s.month.orders, s.month.sales, s.month.net], [4, 750, 60]);
+});
+
 // ---- webhook ----
 
 async function completeTopup(reference: string) {
@@ -521,10 +706,13 @@ test('অর্ডার শেষ হলে সই করা webhook একব�
   assert.equal(h.headers['x-mhgs-signature'], sig);
 });
 
-test('processing অর্ডারে webhook যায় না', async () => {
+test('hold অর্ডার রিসেলারের কাছে processing-ই থাকে, webhook যায় না', async () => {
   await m.svc.setWebhook(reseller, hookUrl);
   await call('POST', '/orders', topupOrder('W-2'));
   await m.svc.deliverDueWebhooks();
+  await m.prisma.order.updateMany({ data: { status: 'hold' } });
+  await m.svc.deliverDueWebhooks();
+  assert.equal((await call('GET', '/orders?reference=W-2')).json.data.status, 'processing');
   assert.equal(hooks.length, 0);
 });
 
@@ -546,6 +734,142 @@ test('পরে webhook বসালে পুরনো শেষ হওয়�
   await m.svc.setWebhook(reseller, hookUrl);
   await m.svc.deliverDueWebhooks();
   assert.equal(hooks.length, 0);
+});
+
+// ---- নিজের সাজানো প্যাকেজ (এক অনুরোধে একাধিক প্যাকেজ) ----
+
+const bundle = (reference: string, ...ids: number[]) => ({
+  reference,
+  items: ids.map((id) => ({ package_id: String(id) })),
+  account_info: { player_id: '123456789' },
+});
+
+async function secondTopup() {
+  const product = await m.prisma.product.findUniqueOrThrow({ where: { slug: 'ff' } });
+  const v = await m.prisma.variation.create({
+    data: { productId: product.id, title: '50 Diamond', price: 40, buyRate: 35, stock: 100 },
+  });
+  return v.id;
+}
+
+test('দুই প্যাকেজের কোড দিলে দুটো আলাদা অর্ডার হয়, টাকা একসাথে কাটে', async () => {
+  await setPricing(0.5);
+  const other = await secondTopup();
+  const r = await call('POST', '/orders', bundle('BN-1', topupPack, other));
+  assert.equal(r.status, 201);
+  assert.equal(r.json.data.reference, 'BN-1');
+  assert.equal(r.json.data.status, 'processing');
+  assert.deepEqual(r.json.data.items.map((i: any) => i.package), ['115 Diamond', '50 Diamond']);
+  assert.equal(r.json.data.amount, 121); // 80 + 40 + প্রতি অর্ডারে 0.5
+  assert.equal(r.json.data.processing_fee, 1);
+  assert.equal(await balance(), 879);
+  const orders = await m.prisma.order.findMany();
+  assert.equal(orders.length, 2);
+  assert.ok(orders.every((o) => (o.accountInfo as any).player_id === '123456789'));
+  assert.equal(await m.prisma.transaction.count(), 2);
+});
+
+test('একই প্যাকেজ দুবার দিলেও দুটো অর্ডার হয়', async () => {
+  const r = await call('POST', '/orders', bundle('BN-2', topupPack, topupPack));
+  assert.equal(r.json.data.items.length, 2);
+  assert.equal(await balance(), 840);
+});
+
+test('সবগুলোর টাকা না থাকলে একটাও অর্ডার হয় না, টাকা ভরলে আবার চলে', async () => {
+  await m.prisma.user.update({ where: { id: reseller }, data: { balance: 100 } });
+  assert.equal((await call('POST', '/orders', bundle('BN-3', topupPack, topupPack))).status, 402);
+  assert.equal(await m.prisma.order.count(), 0);
+  assert.equal(await balance(), 100);
+  await m.prisma.user.update({ where: { id: reseller }, data: { balance: 200 } });
+  assert.equal((await call('POST', '/orders', bundle('BN-3', topupPack, topupPack))).status, 201);
+  assert.equal(await balance(), 40);
+});
+
+test('একটা প্যাকেজ অচল হলে কোনো অর্ডার হয় না, reference-ও মুক্ত থাকে', async () => {
+  assert.equal((await call('POST', '/orders', bundle('BN-4', topupPack, 9999))).status, 404);
+  const out = await secondTopup();
+  await m.prisma.variation.update({ where: { id: out }, data: { stock: 0 } });
+  assert.equal((await call('POST', '/orders', bundle('BN-4', topupPack, out))).status, 422);
+  assert.equal(await m.prisma.order.count(), 0);
+  assert.equal(await balance(), 1000);
+  assert.equal((await call('POST', '/orders', bundle('BN-4', topupPack))).status, 201);
+});
+
+test('একই সাজানো প্যাকেজ একসাথে ১০ বার এলেও একবারই অর্ডার হয়', async () => {
+  const other = await secondTopup();
+  await Promise.all(Array.from({ length: 10 }, () => call('POST', '/orders', bundle('BN-5', topupPack, other))));
+  assert.equal(await m.prisma.order.count(), 2);
+  assert.equal(await balance(), 880);
+  const again = await call('POST', '/orders', bundle('BN-5', topupPack, other));
+  assert.equal(again.status, 200);
+  assert.equal(again.json.duplicate, true);
+  assert.equal(again.json.data.items.length, 2);
+});
+
+test('সার্ভার মাঝপথে থেমে গেলে ২ মিনিট পর একই reference আবার নেওয়া যায়', async () => {
+  // প্রথম অংশের অর্ডার তৈরি হয়েছিল, দ্বিতীয়টার আগেই বন্ধ
+  const { order_id } = await m.orders.addOrder({
+    userId: reseller, variationId: String(topupPack), paymentMethod: 'wallet',
+    accountInfo: { player_id: '1' }, deferPayment: true,
+  });
+  await m.prisma.$executeRaw`
+    INSERT INTO reseller_orders (user_id, reference, item_no, bundle, order_id, created_at)
+    VALUES (${reseller}, 'BN-6', 1, true, ${order_id}, now()), (${reseller}, 'BN-6', 2, true, NULL, now())`;
+  assert.equal((await call('POST', '/orders', bundle('BN-6', topupPack, topupPack))).status, 409);
+  await m.prisma.$executeRaw`UPDATE reseller_orders SET created_at = now() - interval '3 minutes'`;
+  assert.equal((await call('POST', '/orders', bundle('BN-6', topupPack, topupPack))).status, 201);
+  assert.equal(await m.prisma.order.count(), 2);
+  assert.equal(await balance(), 840);
+});
+
+test('টপআপ আর ভাউচার একসাথে দিলে ভাউচারের কোড সাথে সাথে আসে', async () => {
+  const r = await call('POST', '/orders', {
+    reference: 'BN-7',
+    items: [{ package_id: topupPack }, { package_id: voucherPack, quantity: 2 }],
+    account_info: { player_id: '1' },
+  });
+  assert.equal(r.json.data.status, 'processing');
+  assert.equal(r.json.data.items[1].status, 'completed');
+  assert.equal(r.json.data.items[1].voucher_codes.length, 2);
+  assert.equal(await balance(), 720);
+});
+
+test('সাজানো প্যাকেজের webhook-এ পুরো অবস্থা যায়', async () => {
+  await m.svc.setWebhook(reseller, hookUrl);
+  const r = await call('POST', '/orders', bundle('BN-8', topupPack, topupPack));
+  const [a, b] = r.json.data.items.map((i: any) => i.order_id);
+  await m.prisma.order.update({ where: { id: a }, data: { status: 'completed' } });
+  await m.svc.deliverDueWebhooks();
+  assert.equal(hooks.length, 1);
+  assert.equal(hooks[0].body.event, 'bundle.updated');
+  assert.equal(hooks[0].body.data.reference, 'BN-8');
+  assert.equal(hooks[0].body.data.status, 'processing');
+  assert.deepEqual(hooks[0].body.data.items.map((i: any) => i.status), ['completed', 'processing']);
+  await m.prisma.order.update({ where: { id: b }, data: { status: 'completed' } });
+  await m.svc.deliverDueWebhooks();
+  await m.svc.deliverDueWebhooks();
+  assert.equal(hooks.length, 2);
+  assert.equal(hooks[1].body.data.status, 'completed');
+});
+
+test('সাজানো প্যাকেজের অবস্থা: একটা বাতিল হলে partial, সব বাতিল হলে cancelled', async () => {
+  const r = await call('POST', '/orders', bundle('BN-9', topupPack, topupPack));
+  const [a, b] = r.json.data.items.map((i: any) => i.order_id);
+  const statusNow = async () => (await call('GET', '/orders?reference=BN-9')).json.data.status;
+  await m.prisma.order.update({ where: { id: a }, data: { status: 'cancelled' } });
+  assert.equal(await statusNow(), 'processing');
+  await m.prisma.order.update({ where: { id: b }, data: { status: 'completed' } });
+  assert.equal(await statusNow(), 'partial');
+  await m.prisma.order.update({ where: { id: b }, data: { status: 'cancelled' } });
+  assert.equal(await statusNow(), 'cancelled');
+});
+
+test('package_id ও items একসাথে, কোনোটাই না, বা ১০টার বেশি নেয় না', async () => {
+  assert.equal((await call('POST', '/orders', { ...bundle('BN-10', topupPack), package_id: '1' })).status, 422);
+  assert.equal((await call('POST', '/orders', { reference: 'BN-10' })).status, 422);
+  assert.equal((await call('POST', '/orders', { reference: 'BN-10', items: [] })).status, 422);
+  assert.equal((await call('POST', '/orders', bundle('BN-10', ...Array(11).fill(topupPack)))).status, 422);
+  assert.equal(await m.prisma.order.count(), 0);
 });
 
 test('ভেতরের নেটওয়ার্কের ঠিকানা চেনা যায়', async () => {

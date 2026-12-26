@@ -110,14 +110,42 @@ cancelled.
 | `completed` | Delivered. For vouchers the codes are in `voucher_codes` |
 | `cancelled` | Not delivered. The money is returned to your wallet |
 
-A new order can already be `cancelled` in the first answer (for example when the
-last voucher was just sold), so always read `status`.
+If a delivery fails (for example the stock ran out or the player ID is wrong), the
+order stays `processing` while we check it. We then deliver it, or cancel it and
+return the money.
 
 ### Retrying safely
 
 If a request times out, send it again with the **same `reference`**. You get the
 existing order back (`200`, `"duplicate": true`) and are never charged twice.
 Never create a new `reference` for the same customer order.
+
+### Make your own package
+
+Combine several of our packages into one of yours: our 25 Diamond (code `11`) and
+50 Diamond (code `12`) become your 75 Diamond. Send `items` instead of
+`package_id`. We create one order for each item. The codes (`package_id`) are on
+the Reseller API page and in `GET /products`.
+
+```json
+{
+  "reference": "MYSHOP-1003",
+  "items": [{ "package_id": "11" }, { "package_id": "12" }],
+  "account_info": { "player_id": "123456789" }
+}
+```
+
+Answer: `data` has `reference`, `status`, `amount` and `processing_fee` (totals) and
+`items`, where each item is a full order as above.
+
+- 1 to 10 items. To send the same top-up twice, list it twice. Vouchers can use
+  `quantity`.
+- The money for all items is taken together. If the balance is too low or one
+  package is not available, no order is created and nothing is charged.
+- `account_info` is shared by all items. The processing fee is charged per item.
+- `status`: `processing` (at least one item is not finished), `completed` (all
+  delivered), `partial` (some delivered, the money for the cancelled ones is
+  returned) or `cancelled` (none delivered, all money returned).
 
 ## 5. Check an order
 
@@ -137,6 +165,10 @@ Save an `https://` address on the Reseller API page. When an order becomes
 
 `data` is the full order from section 4. Events: `order.completed`,
 `order.cancelled`, and `test` (from the **Send test** button).
+
+For your own package the event is `bundle.updated`. We send it each time one of its
+items is finished, with the whole package as `data`. It is done when `status` is not
+`processing`.
 
 - Answer with any `2xx` within 10 seconds. Otherwise we retry after 1, 5, 15, 60,
   180, 360 and 720 minutes.
@@ -158,7 +190,12 @@ if (!hash_equals($expected, $signature) || abs(time() - (int) $timestamp) > 300)
 }
 
 $event = json_decode($raw, true);
-// find your order by $event['data']['reference'] and update it
+$order = $event['data'];
+// find your order by $order['reference'], then use $order['status']
+$codes = []; // voucher codes, from one package or from each item of your own package
+foreach ($order['items'] ?? [$order] as $item) {
+    $codes = array_merge($codes, $item['voucher_codes'] ?? []);
+}
 http_response_code(200);
 ```
 

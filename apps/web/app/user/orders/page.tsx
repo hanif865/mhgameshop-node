@@ -48,7 +48,7 @@ export default function OrdersPage() {
           : o,
       ),
     );
-    toast.info(`Order #${e.id} is now ${e.status}`);
+    toast.info(`Order #${e.id} is now ${statusOf(e.status).replace(/_/g, ' ')}`);
   });
 
   return (
@@ -76,7 +76,7 @@ export default function OrdersPage() {
                     <p className="text-xs text-slate-400">Order #{o.id}</p>
                     <p className="font-semibold text-slate-800">{pkg}</p>
                   </div>
-                  <Badge status={o.status} />
+                  <Badge status={statusOf(o.status)} />
                 </div>
                 <dl className="mt-3 space-y-1 text-sm">
                   <Row label="Date" value={formatDate(o.createdAt)} />
@@ -96,6 +96,9 @@ export default function OrdersPage() {
     </div>
   );
 }
+
+// pending মানে এখনো টাকা আসেনি
+const statusOf = (s: string) => (s === 'pending' ? 'payment_pending' : s);
 
 function Row({ label, value }: { label: string; value: string }) {
   return (

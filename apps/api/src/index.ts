@@ -15,6 +15,7 @@ import { errorHandler, notFound } from './middleware/error';
 import { configurePassport, passport } from './config/passport';
 import { ensureSpinTable } from './services/spin.service';
 import { ensureTelegramDiscountColumn, ensureSpecialProductColumns } from './services/order.service';
+import { ensureHoldReasonColumn } from './services/order-hold.service';
 import { ensureSavedAccountsTable } from './services/savedAccount.service';
 import { ensureLikeSubscriptionsTable } from './services/like-subscription.service';
 import { ensureResellerTables, startWebhookLoop } from './services/reseller.service';
@@ -96,6 +97,7 @@ async function bootstrap() {
   await ensureSpinTable().catch((e) => logger.error('spin table ensure failed: ' + e.message));
   await ensureTelegramDiscountColumn().catch((e) => logger.error('tg discount column ensure failed: ' + e.message));
   await ensureSpecialProductColumns().catch((e) => logger.error('special product columns ensure failed: ' + e.message));
+  await ensureHoldReasonColumn().catch((e) => logger.error('hold reason column ensure failed: ' + e.message));
   await ensureSavedAccountsTable().catch((e) => logger.error('saved_accounts ensure failed: ' + e.message));
   await ensureLikeSubscriptionsTable().catch((e) => logger.error('like_subscriptions ensure failed: ' + e.message));
 

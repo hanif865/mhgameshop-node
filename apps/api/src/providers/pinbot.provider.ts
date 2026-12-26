@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { holdOrder, providerReason } from '../services/order-hold.service';
 import { topupWebhookUrl } from '../utils/topupWebhook';
 
 /**
@@ -62,7 +63,7 @@ async function postTopup(payload: Record<string, unknown>) {
 // Entry point — mirrors topupnet.provider.placeOrder
 // ---------------------------------------------------------------------------
 export async function placeOrder(order: any, autoVoucher: AutoVoucherLike): Promise<void> {
-  // এরর গিলে ফেলা যাবে না — worker রিট্রাই ও রিফান্ড করে ওটার উপর ভরসা করে
+  // এরর গিলে ফেলা যাবে না — worker রিট্রাই ও hold করে ওটার উপর ভরসা করে
   if (autoVoucher) {
     return placeOrderViaUniPin(order, autoVoucher);
   }
@@ -92,10 +93,12 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     if (!accepted(ok, data)) {
       logger.error(`❌ PinBot rejected order ${order.id}: ${JSON.stringify(data)} — rolling back voucher`);
       await rollbackVoucher(order, autoVoucher.id);
+      await holdOrder(order.id, providerReason(data));
     }
   } catch (e) {
     logger.error(`❌ PinBot voucher exception order ${order.id}: ${(e as Error).message}`);
     await rollbackVoucher(order, autoVoucher.id);
+    await holdOrder(order.id, `No answer from the provider: ${(e as Error).message}`);
   }
 }
 
@@ -187,7 +190,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
   logger.info(
     `📤 PinBot shell order ${order.id} → ${JSON.stringify(maskBody(payload))}`,
   );
-  // ব্যর্থ হলে throw — worker রিট্রাই করবে, শেষে ক্যান্সেল ও রিফান্ড
+  // ব্যর্থ হলে throw — worker রিট্রাই করবে, শেষে hold
   const { ok, data } = await postTopup(payload);
   if (!accepted(ok, data)) {
     logger.error(`❌ PinBot shell failed order ${order.id}: ${JSON.stringify(data)}`);
