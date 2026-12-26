@@ -65,7 +65,8 @@ const ANSWER = `{
     "product": "UniPin",
     "package": "80 UC",
     "quantity": 2,
-    "amount": 200,
+    "amount": 200.5,
+    "processing_fee": 0.5,
     "account_info": null,
     "voucher_codes": ["CODE-1", "CODE-2"],
     "message": null,
@@ -232,7 +233,7 @@ export function ResellerDocs() {
 
       <Section id="docs-balance">
         <Endpoint>GET /balance</Endpoint>
-        <Code title="Answer">{'{ "success": true, "data": { "balance": 1000, "currency": "BDT" } }'}</Code>
+        <Code title="Answer">{'{ "success": true, "data": { "balance": 1000, "currency": "BDT", "processing_fee": 0.5 } }'}</Code>
       </Section>
 
       <Section id="docs-products">
@@ -266,6 +267,10 @@ export function ResellerDocs() {
             ['cancelled', 'Not delivered. The money is returned to your wallet'],
           ]}
         />
+        <p>
+          <b>amount</b> is the total taken from your wallet: price × quantity + processing_fee. The fee is charged
+          once per order and is returned with the rest if the order is cancelled.
+        </p>
         <p>Always read status: a new order can already be cancelled in the first answer.</p>
         <p className="rounded-xl bg-amber-50 p-3 text-amber-900">
           <b>If a request times out,</b> send it again with the same reference. You get the existing order back

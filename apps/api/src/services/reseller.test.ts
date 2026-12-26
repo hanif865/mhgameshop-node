@@ -27,6 +27,7 @@ type Mods = {
 };
 let m: Mods;
 let server: http.Server;
+let root = '';
 let base = '';
 let hookServer: http.Server;
 let hookUrl = '';
@@ -49,6 +50,18 @@ async function call(method: string, path: string, body?: unknown, apiKey: string
   });
   return { status: res.status, json: (await res.json()) as any };
 }
+
+async function admin(method: string, path: string, body?: unknown) {
+  const res = await fetch(`${root}/admin${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, json: (await res.json()) as any };
+}
+
+const setPricing = (processing_fee: number, prices: { variation_id: number; price: number | null }[] = []) =>
+  admin('PUT', `/${reseller}/pricing`, { processing_fee, prices });
 
 const balance = async () =>
   Number((await m.prisma.user.findUniqueOrThrow({ where: { id: reseller } })).balance);
@@ -83,10 +96,13 @@ before(async () => {
   const app = express();
   app.use(express.json());
   app.use('/api/v1', router);
+  // অ্যাডমিন লগইন যাচাই routes/admin/index.ts-এ; এখানে শুধু রাউটটা পরীক্ষা করি।
+  app.use('/admin', (await import('../routes/admin/resellers')).default);
   app.use(errorHandler);
   server = app.listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`;
+  root = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  base = `${root}/api/v1`;
 
   hookServer = http.createServer((req, res) => {
     let raw = '';
@@ -355,6 +371,130 @@ test('পুলের কোড ফুরিয়ে গেলে টাকা 
   );
   assert.deepEqual(rs.flatMap((r) => r.json.data?.voucher_codes ?? []), ['POOL-1']);
   assert.equal(await balance(), 900);
+});
+
+// ---- রিসেলার দাম ও প্রসেসিং ফি ----
+
+test('প্রতি অর্ডারে প্রসেসিং ফি দামের সাথে কাটে', async () => {
+  assert.equal((await setPricing(0.5)).status, 200);
+  const r = await call('POST', '/orders', topupOrder('FEE-1'));
+  assert.equal(r.json.data.amount, 80.5);
+  assert.equal(r.json.data.processing_fee, 0.5);
+  assert.equal(await balance(), 919.5);
+});
+
+test('একাধিক ভাউচারের এক অর্ডারে ফি একবারই', async () => {
+  await setPricing(0.5);
+  const r = await call('POST', '/orders', { reference: 'FEE-2', package_id: String(voucherPack), quantity: 2 });
+  assert.equal(r.json.data.amount, 200.5);
+  assert.equal(await balance(), 799.5);
+});
+
+test('ফি না বসালে কিছু কাটে না', async () => {
+  const r = await call('POST', '/orders', topupOrder('FEE-3'));
+  assert.equal(r.json.data.amount, 80);
+  assert.equal(r.json.data.processing_fee, 0);
+});
+
+test('অর্ডার বাতিল হলে ফি-ও ফেরত যায়', async () => {
+  await setPricing(0.5);
+  await m.prisma.$executeRaw`INSERT INTO pack_recipes (variation_id, uc, qty) VALUES (${voucherPack}, 80, 1)`;
+  await m.prisma.$executeRaw`INSERT INTO voucher_pool (uc, code) VALUES (80, 'POOL-1')`;
+  await Promise.all(
+    Array.from({ length: 4 }, (_, i) =>
+      call('POST', '/orders', { reference: `FR-${i}`, package_id: String(voucherPack) }),
+    ),
+  );
+  assert.equal(await balance(), 899.5);
+});
+
+test('ফি-সহ টাকা না থাকলে অর্ডার নেয় না', async () => {
+  await setPricing(0.5);
+  await m.prisma.user.update({ where: { id: reseller }, data: { balance: 80 } });
+  assert.equal((await call('POST', '/orders', topupOrder('FEE-4'))).status, 402);
+  assert.equal(await balance(), 80);
+});
+
+test('ওয়েবসাইট থেকে দিলেও রিসেলারের ফি কাটে, সাধারণ ইউজারের কাটে না', async () => {
+  await setPricing(0.5);
+  const order = () =>
+    m.orders.addOrder({
+      userId: reseller, variationId: String(topupPack), paymentMethod: 'wallet', accountInfo: { player_id: '1' },
+    });
+  await order();
+  assert.equal(await balance(), 919.5);
+  await m.prisma.user.update({ where: { id: reseller }, data: { role: 'user' } });
+  await order();
+  assert.equal(await balance(), 839.5);
+});
+
+test('অ্যাডমিনের বসানো দাম তালিকায় ও অর্ডারে বসে, সরালে আগের দাম ফেরে', async () => {
+  await setPricing(0, [{ variation_id: topupPack, price: 74.5 }]);
+  const priceNow = async () =>
+    (await call('GET', '/products')).json.data
+      .flatMap((p: any) => p.packages)
+      .find((p: any) => p.id === String(topupPack)).price;
+  assert.equal(await priceNow(), 74.5);
+  assert.equal((await call('POST', '/orders', topupOrder('PR-1'))).json.data.amount, 74.5);
+  await setPricing(0, [{ variation_id: topupPack, price: null }]);
+  assert.equal(await priceNow(), 80);
+});
+
+test('অ্যাডমিন সব প্যাকেজের দাম ও ফি একসাথে দেখে', async () => {
+  await setPricing(0.25, [{ variation_id: topupPack, price: 75 }]);
+  const { status, json } = await admin('GET', `/${reseller}/pricing`);
+  assert.equal(status, 200);
+  assert.equal(json.data.processing_fee, 0.25);
+  assert.equal(json.data.packages.length, 2);
+  assert.deepEqual(json.data.packages.find((p: any) => p.id === topupPack), {
+    id: topupPack, product: 'Free Fire', title: '115 Diamond', price: 80, buy_rate: 70, reseller_price: 75, active: true,
+  });
+});
+
+test('কেনা দামের কম দাম নেয় না, বাকি কিছুও সেভ হয় না', async () => {
+  const r = await setPricing(5, [
+    { variation_id: voucherPack, price: 95 },
+    { variation_id: topupPack, price: 60 },
+  ]);
+  assert.equal(r.status, 422);
+  assert.match(r.json.message, /115 Diamond/);
+  const { json } = await admin('GET', `/${reseller}/pricing`);
+  assert.equal(json.data.processing_fee, 0);
+  assert.ok(json.data.packages.every((p: any) => p.reseller_price === null));
+});
+
+test('ভুল ফি নেয় না, আর রিসেলার না হলে দাম বসানো যায় না', async () => {
+  assert.equal((await setPricing(-1)).status, 422);
+  assert.equal((await setPricing(0.555)).status, 422);
+  await m.prisma.user.update({ where: { id: reseller }, data: { role: 'user' } });
+  assert.equal((await setPricing(1)).status, 404);
+});
+
+test('রিসেলার নিজের ফি দেখতে পায়', async () => {
+  await setPricing(0.5);
+  assert.equal((await call('GET', '/balance')).json.data.processing_fee, 0.5);
+  assert.equal((await m.svc.resellerConfig(reseller)).processing_fee, 0.5);
+});
+
+// ---- লাভের হিসাব ----
+
+test('একাধিক ভাউচারে প্রতিটার কেনা দাম বাদ দিয়ে লাভ হয়', async () => {
+  await call('POST', '/orders', { reference: 'PF-1', package_id: String(voucherPack), quantity: 3 });
+  const order = await m.prisma.order.findFirstOrThrow();
+  assert.equal(Number(order.amount), 300);
+  assert.equal(Number(order.profit), 30); // (100 - 90) × 3
+});
+
+test('একাধিক কম্বোতেও প্রতিটার কেনা দাম বাদ যায়', async () => {
+  const product = await m.prisma.product.findUniqueOrThrow({ where: { slug: 'ff' } });
+  const combo = await m.prisma.comboPackage.create({
+    data: { productId: product.id, title: 'Combo', price: 150, buyRate: 120, stock: 5 },
+  });
+  await m.orders.addOrder({
+    userId: reseller, variationId: `combo-${combo.id}`, paymentMethod: 'wallet',
+    accountInfo: { player_id: '1' }, quantity: 2,
+  });
+  assert.equal(Number((await m.prisma.order.findFirstOrThrow()).profit), 60);
 });
 
 // ---- webhook ----

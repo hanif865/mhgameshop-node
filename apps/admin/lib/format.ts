@@ -4,6 +4,11 @@ export function money(value: number | string | null | undefined): string {
   return `৳${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
 }
 
+/** পয়সাসহ আসল অঙ্ক — রিসেলারের দাম ও প্রসেসিং ফি দেখাতে, যেখানে রাউন্ড করলে ভুল বোঝায়। */
+export function moneyExact(value: number | string | null | undefined): string {
+  return `৳${Number(value ?? 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
 export function formatDate(value: string | Date | null | undefined): string {
   if (!value) return '-';
   return new Date(value).toLocaleString('en-US', {

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { Pencil, Loader2, Plus, Trash2 } from 'lucide-react';
 import { apiGet, apiPut, apiPost, apiDelete, pageData } from '@/lib/api';
 import { DataTable, type Column } from '@/components/DataTable';
@@ -34,6 +35,7 @@ interface Pack {
 
 export default function UsersPage() {
   const toast = useToast();
+  const router = useRouter();
   const [rows, setRows] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(1);
@@ -115,6 +117,8 @@ export default function UsersPage() {
 
   async function save() {
     if (!editing) return;
+    const newReseller =
+      editing.role === 'reseller' && rows.find((r) => r.id === editing.id)?.role !== 'reseller';
     setSaving(true);
     const res = await apiPut(`/api/admin/users/${editing.id}`, {
       balance: Number(editing.balance),
@@ -125,8 +129,9 @@ export default function UsersPage() {
     });
     setSaving(false);
     if (res.success) {
-      toast.success('User updated.');
+      toast.success(newReseller ? 'এবার তার দাম ও প্রসেসিং ফি বসান।' : 'User updated.');
       setEditing(null);
+      if (newReseller) return router.push(`/resellers/${editing.id}`);
       load();
     } else toast.error(res.message || 'Failed.');
   }

@@ -11,6 +11,7 @@ import {
   completeOrderWithWallet,
   finalUnitPrice,
   levelDiscountPercentFor,
+  processingFeeFor,
 } from './order.service';
 
 /**
@@ -45,6 +46,12 @@ export async function ensureResellerTables(): Promise<void> {
     )`);
   await prisma.$executeRawUnsafe(
     'CREATE INDEX IF NOT EXISTS reseller_orders_created_idx ON reseller_orders (created_at)',
+  );
+  await prisma.$executeRawUnsafe(
+    'ALTER TABLE reseller_api ADD COLUMN IF NOT EXISTS processing_fee NUMERIC(16,2) NOT NULL DEFAULT 0',
+  );
+  await prisma.$executeRawUnsafe(
+    'ALTER TABLE orders ADD COLUMN IF NOT EXISTS processing_fee NUMERIC(16,2) NOT NULL DEFAULT 0',
   );
 }
 
@@ -97,14 +104,22 @@ export interface ResellerConfig {
   webhook_url: string | null;
   webhook_secret: string | null;
   last_used_at: Date | null;
+  processing_fee: number;
 }
 
 export async function resellerConfig(userId: number): Promise<ResellerConfig> {
   const [row] = await prisma.$queryRaw<ResellerConfig[]>`
-    SELECT key_hint, enabled, webhook_url, webhook_secret, last_used_at
+    SELECT key_hint, enabled, webhook_url, webhook_secret, last_used_at, processing_fee::float8 AS processing_fee
       FROM reseller_api WHERE user_id = ${userId}`;
   return (
-    row ?? { key_hint: null, enabled: true, webhook_url: null, webhook_secret: null, last_used_at: null }
+    row ?? {
+      key_hint: null,
+      enabled: true,
+      webhook_url: null,
+      webhook_secret: null,
+      last_used_at: null,
+      processing_fee: 0,
+    }
   );
 }
 
@@ -113,7 +128,8 @@ export async function listResellers(opts: { search: string; skip: number; take: 
   const where = Prisma.sql`u.role = 'reseller' AND (u.name ILIKE ${like} OR u.email ILIKE ${like})`;
   const items = await prisma.$queryRaw<unknown[]>`
     SELECT u.id, u.name, u.email, u.balance, u.status, a.key_hint, COALESCE(a.enabled, true) AS enabled,
-           a.webhook_url, a.last_used_at,
+           a.webhook_url, a.last_used_at, COALESCE(a.processing_fee, 0)::float8 AS processing_fee,
+           (SELECT COUNT(*)::int FROM user_prices p WHERE p.user_id = u.id) AS custom_prices,
            (SELECT COUNT(*)::int FROM reseller_orders r WHERE r.user_id = u.id) AS orders
       FROM users u LEFT JOIN reseller_api a ON a.user_id = u.id
      WHERE ${where}
@@ -121,6 +137,92 @@ export async function listResellers(opts: { search: string; skip: number; take: 
   const [{ n }] = await prisma.$queryRaw<{ n: number }[]>`
     SELECT COUNT(*)::int AS n FROM users u WHERE ${where}`;
   return { items, total: n };
+}
+
+// ---------------------------------------------------------------------------
+// অ্যাডমিন: রিসেলারের দাম ও প্রসেসিং ফি
+// ---------------------------------------------------------------------------
+async function findReseller(id: number) {
+  const user = Number.isInteger(id)
+    ? await prisma.user.findFirst({
+        where: { id, role: 'reseller' },
+        select: { id: true, name: true, email: true },
+      })
+    : null;
+  if (!user) throw new HttpError(404, 'Reseller not found.');
+  return user;
+}
+
+/** সব প্যাকেজ — সাধারণ দাম, কেনা দাম ও এই রিসেলারের আলাদা দাম পাশাপাশি। */
+export async function resellerPricing(id: number) {
+  const user = await findReseller(id);
+  const order = [{ orderColumn: 'asc' as const }, { id: 'asc' as const }];
+  const [products, rows, fee] = await Promise.all([
+    prisma.product.findMany({ orderBy: order, include: { variations: { orderBy: order } } }),
+    prisma.$queryRaw<{ variation_id: number; price: unknown }[]>`
+      SELECT variation_id, price FROM user_prices WHERE user_id = ${id}`,
+    processingFeeFor(id),
+  ]);
+  const own = new Map(rows.map((r) => [Number(r.variation_id), Number(r.price)]));
+  return {
+    user,
+    processing_fee: fee,
+    packages: products.flatMap((p) =>
+      p.variations.map((v) => ({
+        id: v.id,
+        product: p.title,
+        title: v.title,
+        price: Number(v.price),
+        buy_rate: Number(v.buyRate),
+        reseller_price: own.get(v.id) ?? null,
+        active: p.status === 1 && v.status === 1,
+      })),
+    ),
+  };
+}
+
+export interface ResellerPriceChange {
+  variation_id: number;
+  price: number | null; // null = আলাদা দাম সরাও
+}
+
+/** ফি ও বদলানো দামগুলো একসাথে সেভ করে — একটা ভুল হলে কোনোটাই হয় না। */
+export async function saveResellerPricing(
+  id: number,
+  fee: number,
+  prices: ResellerPriceChange[],
+): Promise<void> {
+  await findReseller(id);
+  const variations = await prisma.variation.findMany({
+    where: { id: { in: prices.map((p) => p.variation_id) } },
+    select: { id: true, title: true, buyRate: true },
+  });
+  const byId = new Map(variations.map((v) => [v.id, v]));
+  for (const { variation_id, price } of prices) {
+    const v = byId.get(variation_id);
+    if (!v) throw new HttpError(404, `Package ${variation_id} not found.`);
+    // অর্ডারে এমনিতেই কেনা দামের নিচে নামে না (finalUnitPrice), তাই চুপচাপ বেশি না কেটে জানাই।
+    if (price !== null && price < Number(v.buyRate)) {
+      throw new HttpError(422, `${v.title}: দাম কেনা দামের (৳${Number(v.buyRate)}) কম হতে পারবে না।`);
+    }
+  }
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`
+      INSERT INTO reseller_api (user_id, processing_fee) VALUES (${id}, ${fee})
+      ON CONFLICT (user_id) DO UPDATE SET processing_fee = EXCLUDED.processing_fee`;
+    const removed = prices.filter((p) => p.price === null).map((p) => p.variation_id);
+    if (removed.length > 0) {
+      await tx.$executeRaw`
+        DELETE FROM user_prices WHERE user_id = ${id} AND variation_id IN (${Prisma.join(removed)})`;
+    }
+    const set = prices.filter((p) => p.price !== null);
+    if (set.length > 0) {
+      const values = set.map((p) => Prisma.sql`(${id}::int, ${p.variation_id}::int, ${p.price}::numeric)`);
+      await tx.$executeRaw`
+        INSERT INTO user_prices (user_id, variation_id, price) VALUES ${Prisma.join(values)}
+        ON CONFLICT (user_id, variation_id) DO UPDATE SET price = EXCLUDED.price`;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +316,8 @@ export interface ResellerOrder {
   product: string | null;
   package: string | null;
   quantity: number;
-  amount: number;
+  amount: number; // প্রসেসিং ফি সহ মোট
+  processing_fee: number;
   account_info: unknown;
   voucher_codes: string[];
   message: string | null;
@@ -235,6 +338,8 @@ export async function findResellerOrder(
     include: { product: true, variation: true, comboPackage: true },
   });
   if (!o) return null;
+  const [{ fee }] = await prisma.$queryRaw<{ fee: number }[]>`
+    SELECT processing_fee::float8 AS fee FROM orders WHERE id = ${o.id}`;
 
   const isVoucher = o.product?.type === 'voucher';
   const done = o.status === 'completed' || o.status === 'cancelled';
@@ -252,6 +357,7 @@ export async function findResellerOrder(
     package: o.variation?.title ?? o.comboPackage?.title ?? null,
     quantity: o.quantity,
     amount: Number(o.amount),
+    processing_fee: fee,
     account_info: o.accountInfo,
     voucher_codes:
       isVoucher && o.status === 'completed' && o.voucherCode ? o.voucherCode.split(',') : [],

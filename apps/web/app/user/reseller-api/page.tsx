@@ -6,7 +6,7 @@ import { AlertTriangle, Check, Copy, KeyRound, Loader2, Wallet } from 'lucide-re
 import { apiGet, apiPost, apiPut } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { API_URL } from '@/lib/config';
-import { money } from '@/lib/format';
+import { moneyExact } from '@/lib/format';
 import { useToast } from '@/components/ui/Toast';
 import { ResellerDocs } from '@/components/user/ResellerDocs';
 
@@ -16,6 +16,7 @@ interface Config {
   webhook_url: string | null;
   webhook_secret: string | null;
   last_used_at: string | null;
+  processing_fee: number;
 }
 
 const BASE = `${API_URL}/api/v1`;
@@ -150,7 +151,12 @@ export default function ResellerApiPage() {
           <Wallet className="text-primary-dark" aria-hidden />
           <div>
             <p className="text-xs text-slate-500">Wallet balance</p>
-            <p className="text-lg font-extrabold text-primary-dark">{money(user?.balance)}</p>
+            <p className="text-lg font-extrabold text-primary-dark">{moneyExact(user?.balance)}</p>
+            {config.processing_fee > 0 && (
+              <p className="text-xs text-slate-500">
+                Processing fee: {moneyExact(config.processing_fee)} per order
+              </p>
+            )}
           </div>
         </div>
         <Link href="/user/add-funds" className="btn-primary">Add Funds</Link>

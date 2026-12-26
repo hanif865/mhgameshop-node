@@ -27,7 +27,7 @@ Limit: 300 requests per minute per IP address (`429` above that).
 `GET /balance`
 
 ```json
-{ "success": true, "data": { "balance": 1000, "currency": "BDT" } }
+{ "success": true, "data": { "balance": 1000, "currency": "BDT", "processing_fee": 0.5 } }
 ```
 
 ## 3. Products
@@ -90,7 +90,8 @@ Answer (`201`):
     "product": "UniPin",
     "package": "80 UC",
     "quantity": 2,
-    "amount": 200,
+    "amount": 200.5,
+    "processing_fee": 0.5,
     "account_info": null,
     "voucher_codes": ["CODE-1", "CODE-2"],
     "message": null,
@@ -98,6 +99,10 @@ Answer (`201`):
   }
 }
 ```
+
+`amount` is the total taken from your wallet: price × quantity + `processing_fee`.
+The fee is charged once per order and is returned with the rest if the order is
+cancelled.
 
 | `status` | Meaning |
 |---|---|

@@ -1,12 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { apiGet, apiPut, pageData } from '@/lib/api';
 import { DataTable, type Column } from '@/components/DataTable';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { StatusBadge } from '@/components/StatusBadge';
 import { useToast } from '@/components/ui/Toast';
-import { formatDate, money } from '@/lib/format';
+import { formatDate, moneyExact } from '@/lib/format';
 
 interface Reseller {
   id: number;
@@ -18,6 +19,8 @@ interface Reseller {
   webhook_url: string | null;
   last_used_at: string | null;
   orders: number;
+  processing_fee: number;
+  custom_prices: number;
 }
 
 export default function ResellersPage() {
@@ -65,10 +68,17 @@ export default function ResellersPage() {
         <div>
           <p className="font-medium text-slate-800">{r.name}</p>
           <p className="text-xs text-slate-500">{r.email}</p>
+          <Link
+            href={`/resellers/${r.id}`}
+            aria-label={`Set price and fee for ${r.name}`}
+            className="btn-ghost mt-1 whitespace-nowrap px-2 py-1 text-xs"
+          >
+            Price &amp; fee · {r.custom_prices} prices · {moneyExact(r.processing_fee)}
+          </Link>
         </div>
       ),
     },
-    { key: 'balance', label: 'Balance', render: (r) => money(r.balance) },
+    { key: 'balance', label: 'Balance', render: (r) => moneyExact(r.balance) },
     { key: 'orders', label: 'API orders' },
     { key: 'key', label: 'Key', render: (r) => (r.key_hint ? <code>{r.key_hint}</code> : 'Not created') },
     {
@@ -102,7 +112,8 @@ export default function ResellersPage() {
     <div>
       <h1 className="mb-1 text-2xl font-bold text-slate-800">Reseller API</h1>
       <p className="mb-5 text-sm text-slate-500">
-        কাউকে রিসেলার করতে Users পেজে তার Role &quot;Reseller&quot; করুন; আলাদা দামও সেখানেই বসে। এরপর সে
+        কাউকে রিসেলার করতে Users পেজে তার Role &quot;Reseller&quot; করুন। তার দাম ও প্রসেসিং ফি বসাতে এখানে
+        &quot;Price &amp; fee&quot; চাপুন। এরপর সে
         নিজের প্রোফাইলের &quot;Reseller API&quot; পেজ থেকে key বানাতে পারবে।
       </p>
       {error && (

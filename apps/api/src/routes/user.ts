@@ -1,3 +1,4 @@
+import { processingFeeFor } from '../services/order.service';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -87,7 +88,7 @@ router.get(
       SELECT variation_id, price FROM user_prices WHERE user_id = ${req.userId!}`;
     const overrides: Record<number, number> = {};
     for (const r of rows) overrides[Number(r.variation_id)] = Number(r.price);
-    return ok(res, { overrides });
+    return ok(res, { overrides, processing_fee: await processingFeeFor(req.userId!) });
   }),
 );
 

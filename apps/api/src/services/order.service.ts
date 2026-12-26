@@ -128,6 +128,23 @@ async function hasUserPrice(userId: number, variationId: number): Promise<boolea
 }
 
 /**
+ * রিসেলারের প্রতি অর্ডারের প্রসেসিং ফি (৳)। রিসেলার না হলে 0 — তখন raw টেবিলটা
+ * ছোঁয়াই হয় না, তাই সাধারণ কাস্টমারের অর্ডার এর ওপর নির্ভর করে না।
+ */
+export async function processingFeeFor(userId: number): Promise<number> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+  if (user?.role !== 'reseller') return 0;
+  const [row] = await prisma.$queryRaw<{ processing_fee: unknown }[]>`
+    SELECT processing_fee FROM reseller_api WHERE user_id = ${userId}`;
+  return Number(row?.processing_fee ?? 0);
+}
+
+/** ফি order.amount-এর ভেতরেই থাকে (তাই বাতিলে ফেরতও যায়); কত ছিল সেটা আলাদা লিখে রাখি। */
+async function saveProcessingFee(orderId: number, fee: number): Promise<void> {
+  if (fee > 0) await prisma.$executeRaw`UPDATE orders SET processing_fee = ${fee} WHERE id = ${orderId}`;
+}
+
+/**
  * স্পেশাল (লকড) প্রোডাক্ট — এই ইউজারের lifetime completed খরচ unlockThreshold-এর
  * নিচে হলে অর্ডার আটকাই। ফ্রন্টএন্ডের লক-কার্ড শুধু UX; আসল নিরাপত্তা এই গার্ডে
  * (UI বাইপাস ঠেকাতে)। order.create-এর আগে ডাকা হয়।
@@ -226,8 +243,9 @@ async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderR
   // টেলিগ্রাম থেকে অর্ডার হলে এই ইউজারের ফ্ল্যাট ছাড় (লেভেল ছাড়ের সাথে stack)
   const flat = input.source === 'telegram' ? await telegramDiscountFor(input.userId) : 0;
   const price = finalUnitPrice(basePrice, buyRate, levelPercent, flat);
-  const amount = price * input.quantity;
-  const profit = amount > buyRate ? money(amount - buyRate) : '0';
+  const fee = await processingFeeFor(input.userId);
+  const amount = price * input.quantity + fee;
+  const profit = money(Math.max(amount - buyRate * input.quantity, 0));
 
   const accountInfo = ACCOUNT_INFO_TYPES.includes(variation.product.type)
     ? (input.accountInfo as Prisma.InputJsonValue)
@@ -251,6 +269,7 @@ async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderR
   // Facebook ম্যাচ-সিগন্যাল রাখি (গেটওয়ে হলে finalizePayment-এর ভেতর সিঙ্ক্রোনাস
   // wallet fulfil হওয়ার আগেই লেখা জরুরি — race এড়াতে এখানেই)।
   await storeFbContext(order.id, input.tracking);
+  await saveProcessingFee(order.id, fee);
   await input.onCreated?.(order.id);
 
   return finalizePayment(order, input.paymentMethod);
@@ -279,8 +298,9 @@ async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderRe
   // টেলিগ্রাম ফ্ল্যাট ছাড় (লেভেল ছাড়ের সাথে stack)
   const flat = input.source === 'telegram' ? await telegramDiscountFor(input.userId) : 0;
   const price = finalUnitPrice(basePrice, buyRate, levelPercent, flat);
-  const amount = price * input.quantity;
-  const profit = amount > buyRate ? money(amount - buyRate) : '0';
+  const fee = await processingFeeFor(input.userId);
+  const amount = price * input.quantity + fee;
+  const profit = money(Math.max(amount - buyRate * input.quantity, 0));
 
   const order = await prisma.order.create({
     data: {
@@ -301,6 +321,7 @@ async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderRe
   });
 
   await storeFbContext(order.id, input.tracking);
+  await saveProcessingFee(order.id, fee);
   await input.onCreated?.(order.id);
 
   return finalizePayment(order, input.paymentMethod);

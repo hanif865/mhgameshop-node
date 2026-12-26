@@ -63,7 +63,9 @@ router.get(
       },
     });
     if (!order) throw new HttpError(404, 'Order not found.');
-    return ok(res, order);
+    const [{ fee }] = await prisma.$queryRaw<{ fee: number }[]>`
+      SELECT processing_fee::float8 AS fee FROM orders WHERE id = ${order.id}`;
+    return ok(res, { ...order, processingFee: fee });
   }),
 );
 

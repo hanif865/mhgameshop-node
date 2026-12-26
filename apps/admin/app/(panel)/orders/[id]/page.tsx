@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { apiGet, apiPut } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
-import { money, formatDate } from '@/lib/format';
+import { money, moneyExact, formatDate } from '@/lib/format';
 import { useToast } from '@/components/ui/Toast';
 
 const STATUSES = ['pending', 'processing', 'autoprocessing', 'completed', 'cancelled', 'hold'];
@@ -91,7 +91,10 @@ export default function OrderDetail({ params }: { params: { id: string } }) {
               ) : (
                 <Item label="Account Info" value="—" />
               )}
-              <Item label="Amount" value={money(order.amount)} />
+              <Item label="Amount" value={order.processingFee > 0 ? moneyExact(order.amount) : money(order.amount)} />
+              {order.processingFee > 0 && (
+                <Item label="Processing fee (included)" value={moneyExact(order.processingFee)} />
+              )}
               <Item label="Profit" value={money(order.profit)} />
               <Item label="Payment" value={order.paymentMethod ?? '—'} />
               <Item label="Date" value={formatDate(order.createdAt)} />

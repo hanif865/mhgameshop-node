@@ -6,6 +6,7 @@ import { resellerLimiter } from '../middleware/rateLimiter';
 import { asyncHandler, HttpError } from '../middleware/error';
 import { ok } from '../utils/response';
 import { findResellerOrder, listPackages, placeResellerOrder } from '../services/reseller.service';
+import { processingFeeFor } from '../services/order.service';
 
 /**
  * /api/v1/* — রিসেলারের ওয়েবসাইটের জন্য (সার্ভার থেকে সার্ভার)।
@@ -19,7 +20,11 @@ router.get(
   '/balance',
   asyncHandler(async (req, res) => {
     const user = await prisma.user.findUniqueOrThrow({ where: { id: req.userId! } });
-    return ok(res, { balance: Number(user.balance), currency: 'BDT' });
+    return ok(res, {
+      balance: Number(user.balance),
+      currency: 'BDT',
+      processing_fee: await processingFeeFor(req.userId!),
+    });
   }),
 );
 

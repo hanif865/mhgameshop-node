@@ -10,7 +10,7 @@ import { useToast } from '@/components/ui/Toast';
 import { useSettings } from '@/lib/settings';
 import { apiGet, apiPost } from '@/lib/api';
 import { imageUrl } from '@/lib/config';
-import { money } from '@/lib/format';
+import { money, moneyExact } from '@/lib/format';
 import { fbTrack, getFbCookies } from '@/lib/fbpixel';
 import { readUidHistory, rememberUid } from '@/lib/uidHistory';
 import { SpecialLockCard } from '@/components/checkout/SpecialLockCard';
@@ -89,6 +89,8 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
   // দামে বসাই, বট যেভাবে দেখায় ঠিক সেভাবে। { variationId: price }
   const [priceOverrides, setPriceOverrides] = useState<Record<number, number>>({});
 
+  const [processingFee, setProcessingFee] = useState(0); // শুধু রিসেলারের, প্রতি অর্ডারে একবার
+
   // Auto-select Wallet once the user loads with a positive balance (user is
   // fetched async, so the initial state can't rely on it). Manual changes stick.
   const autoSelected = useRef(false);
@@ -128,10 +130,14 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
   useEffect(() => {
     if (!user) {
       setPriceOverrides({});
+      setProcessingFee(0);
       return;
     }
-    apiGet<{ overrides: Record<number, number> }>('/api/user/prices')
-      .then((r) => setPriceOverrides(r.data?.overrides ?? {}))
+    apiGet<{ overrides: Record<number, number>; processing_fee?: number }>('/api/user/prices')
+      .then((r) => {
+        setPriceOverrides(r.data?.overrides ?? {});
+        setProcessingFee(r.data?.processing_fee ?? 0);
+      })
       .catch(() => setPriceOverrides({}));
   }, [user]);
 
@@ -178,7 +184,9 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
       ? Number(priceOf(selection.id, selection.price))
       : Number(selection.price)
     : 0;
-  const selectedPrice = selectionUnit * qty;
+  const exactTotal =
+    processingFee > 0 || (selection?.kind === 'variation' && priceOverrides[selection.id] !== undefined);
+  const selectedPrice = selection ? selectionUnit * qty + processingFee : 0;
   const maxQty = isVoucher && selection ? Math.max(1, selection.stock) : 99;
   const typeLabel = product.type.charAt(0).toUpperCase() + product.type.slice(1);
 
@@ -340,6 +348,7 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
                   key={`v-${v.id}`}
                   title={v.title}
                   price={priceOf(v.id, v.price)}
+                  exact={priceOverrides[v.id] !== undefined}
                   outOfStock={v.stock <= 0}
                   active={selection?.kind === 'variation' && selection.id === v.id}
                   onClick={() =>
@@ -552,8 +561,15 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
             <p className="mt-3 flex items-center gap-1.5 text-sm text-slate-500">
               <Info size={15} className="text-primary" />
               প্রোডাক্টটি কিনতে আপনার প্রয়োজন{' '}
-              <span className="font-bold text-primary-dark">{money(selectedPrice)}</span>
+              <span className="font-bold text-primary-dark">
+                {exactTotal ? moneyExact(selectedPrice) : money(selectedPrice)}
+              </span>
             </p>
+            {processingFee > 0 && (
+              <p className="mt-1 pl-5 text-xs text-slate-500">
+                প্রতি অর্ডারে প্রসেসিং ফি {moneyExact(processingFee)} সহ
+              </p>
+            )}
 
             {!user ? (
               <>
@@ -662,12 +678,14 @@ function Section({
 function PackageTile({
   title,
   price,
+  exact,
   active,
   outOfStock,
   onClick,
 }: {
   title: string;
   price: string;
+  exact?: boolean; // রিসেলারের আলাদা দাম — পয়সাসহ
   active: boolean;
   outOfStock?: boolean;
   onClick: () => void;
@@ -690,7 +708,7 @@ function PackageTile({
         </span>
       )}
       <span className="text-sm font-semibold text-slate-800">{title}</span>
-      <span className="mt-1 text-xs font-bold text-primary-dark">{money(price)}</span>
+      <span className="mt-1 text-xs font-bold text-primary-dark">{exact ? moneyExact(price) : money(price)}</span>
     </button>
   );
 }
