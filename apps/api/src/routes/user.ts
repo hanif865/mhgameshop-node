@@ -10,6 +10,12 @@ import { submitVideo, mySubmissions } from '../services/creator.service';
 import { spinStatus, doSpin } from '../services/spin.service';
 import { listSavedAccounts, saveAccount, removeSavedAccount } from '../services/savedAccount.service';
 import { listUserLikeSubscriptions } from '../services/like-subscription.service';
+import {
+  issueApiKey,
+  resellerConfig,
+  sendTestWebhook,
+  setWebhook,
+} from '../services/reseller.service';
 import { gs } from '../utils/settings';
 import { levelFor, levelLadder } from '../utils/levels';
 
@@ -260,6 +266,40 @@ router.get(
     const items = await listUserLikeSubscriptions(req.userId!);
     return ok(res, { items });
   }),
+);
+
+// ---------------------------------------------------------------------------
+// রিসেলারের API সেটিংস (key ও webhook)
+// ---------------------------------------------------------------------------
+router.use('/reseller-api', (req, _res, next) =>
+  next(req.userRole === 'reseller' ? undefined : new HttpError(403, 'Reseller account required.')),
+);
+
+// GET /api/user/reseller-api
+router.get(
+  '/reseller-api',
+  asyncHandler(async (req, res) => ok(res, await resellerConfig(req.userId!))),
+);
+
+// POST /api/user/reseller-api/key — নতুন key (আগেরটা অচল হয়ে যায়)
+router.post(
+  '/reseller-api/key',
+  asyncHandler(async (req, res) => ok(res, await issueApiKey(req.userId!), 'API key created.')),
+);
+
+// PUT /api/user/reseller-api/webhook
+router.put(
+  '/reseller-api/webhook',
+  asyncHandler(async (req, res) => {
+    const { url } = z.object({ url: z.string().trim().url().max(500).nullable() }).parse(req.body);
+    return ok(res, await setWebhook(req.userId!, url), 'Webhook saved.');
+  }),
+);
+
+// POST /api/user/reseller-api/webhook/test
+router.post(
+  '/reseller-api/webhook/test',
+  asyncHandler(async (req, res) => ok(res, await sendTestWebhook(req.userId!))),
 );
 
 export default router;

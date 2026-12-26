@@ -48,6 +48,7 @@ const GROUPS: {
       { href: '/creator', label: 'Creator Videos' },
       { href: '/broadcast', label: 'Broadcast' },
       { href: '/users', label: 'Users' },
+      { href: '/resellers', label: 'Reseller API' },
       { href: '/deposits', label: 'Deposits' },
       { href: '/transactions', label: 'Transactions' },
     ],

@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { topupWebhookUrl } from '../utils/topupWebhook';
 import { parsePackage } from './pinbot.provider';
 
 /**
@@ -35,10 +36,6 @@ async function conf() {
     .trim()
     .replace(/\/+$/, '');
   return { apiKey, baseUrl };
-}
-
-function webhookUrl(): string {
-  return `${env.APP_URL.replace(/\/+$/, '')}/api/webhook/auto-topup`;
 }
 
 /** Nexa accepts asynchronously — anything but an outright error means queued. */
@@ -106,11 +103,11 @@ export async function placeOrderViaShell(order: any): Promise<void> {
     code: shopCode,
     package: pkg,
     qty,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   // shopCode/package গোপন নয় — নিরাপদে লগ করা যায় (Garena ক্রেডেনশিয়াল পাঠাই না)।
-  logger.info(`📤 Nexa shell order ${order.id} → ${JSON.stringify(payload)}`);
+  logger.info(`📤 Nexa shell order ${order.id} → ${JSON.stringify({ ...payload, url: '••••' })}`);
   // ব্যর্থ হলে throw — worker রিট্রাই করবে, শেষে ক্যান্সেল ও রিফান্ড
   const { ok, data } = await postTopup(payload);
   if (!accepted(ok, data)) {
@@ -125,7 +122,7 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     orderid: String(order.id),
     playerid: String(order.accountInfo?.player_id ?? ''),
     code, // ভাউচার কোড — লগে দেখাই না
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 Nexa voucher order ${order.id}`);
@@ -151,7 +148,7 @@ export async function placeComboVoucherOrder(
     orderid: `${order.id}-${itemIndex}`,
     playerid: String(order.accountInfo?.player_id ?? ''),
     code: Array.isArray(code) ? code[0] : code,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 Nexa combo order ${order.id}-${itemIndex}`);

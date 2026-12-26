@@ -1,7 +1,6 @@
 import { Router, type Request } from 'express';
 import { prisma } from '../config/database';
 import { env } from '../config/env';
-import { gs } from '../utils/settings';
 import { asyncHandler } from '../middleware/error';
 import { logger } from '../utils/logger';
 import { verifyPayment } from '../providers/uddoktapay.provider';
@@ -11,6 +10,7 @@ import { maybeFinalize, cancelAndRefund } from '../services/combo-order.service'
 import { restorePoolCodes, markPoolCodesInvalid } from '../services/pool.service';
 import { comboItemUpdate } from '../services/notification.service';
 import { emitOrderStatus } from '../realtime';
+import { isTopupSignature } from '../utils/topupWebhook';
 
 const router = Router();
 
@@ -87,44 +87,28 @@ function shouldCancel(content: unknown): boolean {
 
 // ---------------------------------------------------------------------------
 // POST /api/webhook/uddoktapay — server-to-server webhook.
-// Validates the API-key header, then settles from the body (verifying if needed).
+// বডির status/metadata কখনো বিশ্বাস করি না — যে কেউ এই URL-এ "COMPLETED" পাঠাতে
+// পারে। শুধু invoice_id নিয়ে UddoktaPay-এর Verify API থেকে আসল তথ্য আনি।
 // ---------------------------------------------------------------------------
 router.post(
   '/uddoktapay',
   asyncHandler(async (req, res) => {
-    const body = req.body ?? {};
-    logger.info(`📩 UddoktaPay webhook: ${JSON.stringify(body)}`);
+    const invoiceId = String(req.body?.invoice_id ?? '').trim();
+    logger.info(`📩 UddoktaPay webhook: invoice ${invoiceId || '(missing)'}`);
+    if (!invoiceId) return res.status(400).json({ success: false, message: 'Missing invoice_id.' });
 
-    // Optional API-key validation (UddoktaPay sends it in this header).
-    const s = await gs();
-    const myKey = (s.str('uddoktapay_api_key') || process.env.UDDOKTAPAY_API_KEY || '').trim();
-    const headerKey = String(req.headers['rt-uddoktapay-api-key'] ?? '').trim();
-    if (myKey && headerKey && headerKey !== myKey) {
-      return res.status(401).json({ success: false, message: 'Unauthorized.' });
+    let v;
+    try {
+      v = await verifyPayment(invoiceId); // throws unless COMPLETED
+    } catch (e) {
+      logger.warn(`UddoktaPay webhook not settled (${invoiceId}): ${(e as Error).message}`);
+      return res.status(422).json({ success: false, message: 'Payment not verified.' });
     }
-
-    let status = body.status;
-    let meta = parseMeta(body.metadata);
-    let paymentMethod = body.payment_method ?? 'UddoktaPay';
-    let transactionId = body.transaction_id ?? body.invoice_id;
-
-    // Fall back to Verify Payment if the body is missing what we need.
-    const needsVerify = !status || (!meta.order_id && !meta.deposit_id);
-    if (needsVerify && body.invoice_id) {
-      try {
-        const v = await verifyPayment(String(body.invoice_id));
-        status = v.status;
-        meta = parseMeta(v.metadata);
-        paymentMethod = v.payment_method ?? paymentMethod;
-        transactionId = v.transaction_id ?? transactionId;
-      } catch (e) {
-        logger.error(`UddoktaPay verify failed: ${(e as Error).message}`);
-      }
-    }
-
-    if (String(status).toUpperCase() === 'COMPLETED') {
-      await settlePayment(meta, paymentMethod, String(transactionId));
-    }
+    await settlePayment(
+      parseMeta(v.metadata),
+      v.payment_method ?? 'UddoktaPay',
+      String(v.transaction_id ?? invoiceId),
+    );
     return res.json({ success: true });
   }),
 );
@@ -167,14 +151,20 @@ router.get('/uddoktapay/callback', asyncHandler(handleCallback));
 router.post('/uddoktapay/callback', asyncHandler(handleCallback));
 
 // ---------------------------------------------------------------------------
-// POST /api/webhook/auto-topup — TopupNet delivery result.
+// POST /api/webhook/auto-topup/:signature — টপআপ প্রোভাইডারের ডেলিভারি ফলাফল।
+// সই ছাড়া বা ভুল সইয়ের বার্তা কিছুই বদলায় না (utils/topupWebhook.ts)।
 // ---------------------------------------------------------------------------
 router.post(
-  '/auto-topup',
+  '/auto-topup/:signature?',
   asyncHandler(async (req, res) => {
-    logger.info(`📩 TopupNet webhook: ${JSON.stringify(req.body)}`);
-
     let rawOrderId = req.body?.orderid ?? req.body?.merchant_order_id;
+    if (!rawOrderId) return res.status(400).json({ message: 'Missing order ID' });
+    if (!isTopupSignature(rawOrderId, req.params.signature ?? '')) {
+      logger.warn(`⛔ Top-up webhook refused (bad signature): ${JSON.stringify(req.body)}`);
+      return res.status(401).json({ message: 'Unauthorized' });
+    }
+    logger.info(`📩 Top-up webhook: ${JSON.stringify(req.body)}`);
+
     let status = req.body?.status;
     // Nexa reports 'completed' for a fully-delivered order — treat it as
     // success (topupnet/pinbot only ever send success|failed|partial).
@@ -202,8 +192,6 @@ router.post(
         status = batch.some((b) => b.ok) ? 'success' : 'failed';
       }
     }
-
-    if (!rawOrderId) return res.status(400).json({ message: 'Missing order ID' });
 
     // ৫টার বেশি কোড লাগলে পুল অর্ডার ভাগ হয়ে যায় এবং orderid হয়
     // "{orderId}-b2"। সেটা কম্বো সাব-আইটেম নয় — মূল অর্ডারেরই ফল।
@@ -278,10 +266,21 @@ router.post(
       // ফেল মানেই কাস্টমার আইটেম পায়নি — অর্ডার processing এ ঝুলিয়ে না রেখে
       // সবসময় ক্যান্সেল করে টাকা ফেরত দিই। (আগে শুধু চেনা কারণে হত, বাকিগুলো
       // আটকে থাকত।)
-      await prisma.order.update({
-        where: { id: order.id },
-        data: { status: 'cancelled', voucherCode: content },
+      // একই বার্তা একসাথে দুবার এলেও একবারই রিফান্ড; বাতিল আর রিফান্ড একসাথে হয়।
+      const cancelled = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.order.updateMany({
+          where: { id: order.id, status: order.status },
+          data: { status: 'cancelled', voucherCode: content },
+        });
+        if (count > 0) {
+          await tx.user.update({
+            where: { id: order.userId },
+            data: { balance: { increment: order.amount } },
+          });
+        }
+        return count > 0;
       });
+      if (!cancelled) return res.json({ message: 'Already processed' });
 
       // অটো-ভাউচার রিজার্ভ থাকলে ছেড়ে দিই
       const autoVoucher = await prisma.autoVoucher.findFirst({ where: { orderId: order.id } });
@@ -298,12 +297,6 @@ router.post(
       } else {
         await restorePoolCodes(order.id);
       }
-
-      // টাকা ফেরত
-      await prisma.user.update({
-        where: { id: order.userId },
-        data: { balance: { increment: order.amount } },
-      });
 
       logger.warn(`⚠️ Order ${order.id} cancelled & refunded ৳${order.amount} (${content})`);
       await emitOrderStatus(order.id);

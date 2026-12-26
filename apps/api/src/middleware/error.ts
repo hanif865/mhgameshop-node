@@ -57,6 +57,12 @@ export function errorHandler(
       .json({ success: false, message: err.message, errors: err.errors });
   }
 
+  // ভাঙা JSON বা বেশি বড় body — express.json() এগুলোতে 4xx status দিয়ে দেয়
+  const status = (err as { status?: unknown } | null)?.status;
+  if (err instanceof Error && 'type' in err && typeof status === 'number' && status < 500) {
+    return res.status(status).json({ success: false, message: 'Invalid request body.' });
+  }
+
   // Prisma known errors
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === 'P2002') {

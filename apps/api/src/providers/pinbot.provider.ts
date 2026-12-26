@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { topupWebhookUrl } from '../utils/topupWebhook';
 
 /**
  * PinBot provider — same surface as topupnet.provider.ts so the two are
@@ -29,10 +30,6 @@ async function conf() {
   return { apiKey, baseUrl };
 }
 
-function webhookUrl(): string {
-  return `${env.APP_URL.replace(/\/+$/, '')}/api/webhook/auto-topup`;
-}
-
 /** PinBot accepts asynchronously — anything but an outright error means queued. */
 function accepted(ok: boolean, data: any): boolean {
   if (!ok) return false;
@@ -43,7 +40,7 @@ function accepted(ok: boolean, data: any): boolean {
 /** লগে দেখানোর আগে গোপন ফিল্ড ঢেকে দিই — পাসওয়ার্ড/2FA যেন না ফাঁস হয়। */
 function maskBody(p: Record<string, unknown>) {
   const hide = (v: unknown) => (v ? '••••' : v);
-  return { ...p, password: hide(p.password), autocode: hide(p.autocode) };
+  return { ...p, password: hide(p.password), autocode: hide(p.autocode), url: hide(p.url) };
 }
 
 async function postTopup(payload: Record<string, unknown>) {
@@ -86,7 +83,7 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     orderid: String(order.id),
     playerid: String(playerId),
     code,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 PinBot voucher order ${order.id}`);
@@ -116,7 +113,7 @@ export async function placePoolOrder(
     orderid: `${order.id}${suffix}`,
     playerid: String(order.accountInfo?.player_id ?? ''),
     code: codes.join(','),
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 PinBot pool order ${order.id}${suffix} — ${codes.length} code(s)`);
@@ -183,7 +180,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
     username: shell.username,
     password: shell.password,
     autocode: shell.autocode ?? '',
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   // qty লগে দেখাই যাতে "কতবার রিডিম গেল" যাচাই করা যায়
@@ -208,7 +205,7 @@ export async function placeComboVoucherOrder(
     orderid: `${order.id}-${itemIndex}`,
     playerid: String(order.accountInfo?.player_id ?? ''),
     code: Array.isArray(code) ? code[0] : code,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 PinBot combo order ${order.id}-${itemIndex}`);

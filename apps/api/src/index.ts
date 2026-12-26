@@ -17,6 +17,7 @@ import { ensureSpinTable } from './services/spin.service';
 import { ensureTelegramDiscountColumn, ensureSpecialProductColumns } from './services/order.service';
 import { ensureSavedAccountsTable } from './services/savedAccount.service';
 import { ensureLikeSubscriptionsTable } from './services/like-subscription.service';
+import { ensureResellerTables, startWebhookLoop } from './services/reseller.service';
 
 import authRoutes from './routes/auth';
 import productRoutes from './routes/products';
@@ -28,6 +29,7 @@ import uidCheckerRoutes from './routes/uid-checker';
 import adminRoutes from './routes/admin';
 import publicRoutes from './routes/public';
 import botRoutes from './routes/bot';
+import resellerRoutes from './routes/reseller';
 
 const app = express();
 
@@ -66,6 +68,8 @@ app.get('/api/health', async (_req, res) => {
 });
 
 // ---- API routes ----
+// রিসেলার API — নিজস্ব সীমা আছে, তাই generalLimiter-এর আগে
+app.use('/api/v1', resellerRoutes);
 app.use('/api', generalLimiter);
 app.use('/api', publicRoutes);
 app.use('/api/auth', authRoutes);
@@ -94,6 +98,10 @@ async function bootstrap() {
   await ensureSpecialProductColumns().catch((e) => logger.error('special product columns ensure failed: ' + e.message));
   await ensureSavedAccountsTable().catch((e) => logger.error('saved_accounts ensure failed: ' + e.message));
   await ensureLikeSubscriptionsTable().catch((e) => logger.error('like_subscriptions ensure failed: ' + e.message));
+
+  await ensureResellerTables()
+    .then(startWebhookLoop)
+    .catch((e) => logger.error('reseller tables ensure failed: ' + e.message));
 
   const server = http.createServer(app);
   initSocket(server); // attach Socket.io

@@ -58,9 +58,11 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
   const { user } = useAuth();
   const toast = useToast();
   const router = useRouter();
-  const { get } = useSettings();
+  const { get, bool } = useSettings();
   const walletImage = get('wallet_pay_image');
   const instantImage = get('instant_pay_image');
+  // সেটিংস লোড না হলে ওয়ালেট লুকাই না; শুধু অ্যাডমিন বন্ধ করলে।
+  const walletEnabled = get('wallet') === '' || bool('wallet');
 
   const customFields = Array.isArray(product.formFields) ? product.formFields : [];
   const hasCustomFields = customFields.length > 0;
@@ -91,11 +93,11 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
   // fetched async, so the initial state can't rely on it). Manual changes stick.
   const autoSelected = useRef(false);
   useEffect(() => {
-    if (!autoSelected.current && user && Number(user.balance) > 0) {
+    if (!autoSelected.current && walletEnabled && user && Number(user.balance) > 0) {
       setPayment('wallet');
       autoSelected.current = true;
     }
-  }, [user]);
+  }, [user, walletEnabled]);
 
   // Reset quantity when the selected package changes.
   useEffect(() => {
@@ -526,15 +528,17 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
           )}
 
           <Section num={3} title="Select one option">
-            <div className="grid grid-cols-2 gap-3">
-              <PaymentTile
-                active={payment === 'wallet'}
-                onClick={() => setPayment('wallet')}
-                icon={<Wallet />}
-                image={walletImage}
-                title="Wallet Pay"
-                subtitle={money(user?.balance)}
-              />
+            <div className={clsx('grid gap-3', walletEnabled && 'grid-cols-2')}>
+              {walletEnabled && (
+                <PaymentTile
+                  active={payment === 'wallet'}
+                  onClick={() => setPayment('wallet')}
+                  icon={<Wallet />}
+                  image={walletImage}
+                  title="Wallet Pay"
+                  subtitle={money(user?.balance)}
+                />
+              )}
               <PaymentTile
                 active={payment === 'uddoktapay'}
                 onClick={() => setPayment('uddoktapay')}

@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import clsx from 'clsx';
-import { ShoppingBag, Ticket, Wallet, ArrowLeftRight, User as UserIcon, Gift, Video, Sparkles, Heart } from 'lucide-react';
+import { ShoppingBag, Ticket, Wallet, ArrowLeftRight, User as UserIcon, Gift, Video, Sparkles, Heart, KeyRound } from 'lucide-react';
 import { useAuth } from '@/lib/auth';
 import { money } from '@/lib/format';
 
@@ -16,6 +16,7 @@ const LINKS = [
   { href: '/user/referral', label: 'Refer & Earn', icon: Gift },
   { href: '/user/spin', label: 'Spin & Win', icon: Sparkles },
   { href: '/user/creator', label: 'Creator Program', icon: Video },
+  { href: '/user/reseller-api', label: 'Reseller API', icon: KeyRound, reseller: true },
   { href: '/user/account', label: 'Account', icon: UserIcon },
 ];
 
@@ -48,7 +49,7 @@ export function UserSidebar() {
       </div>
 
       <nav className="card mt-4 space-y-1 p-3">
-        {LINKS.map(({ href, label, icon: Icon }) => {
+        {LINKS.filter((l) => !l.reseller || user?.role === 'reseller').map(({ href, label, icon: Icon }) => {
           const active = pathname.startsWith(href);
           return (
             <Link

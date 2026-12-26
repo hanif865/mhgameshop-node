@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { gs } from '../utils/settings';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
+import { topupWebhookUrl } from '../utils/topupWebhook';
 
 /**
  * TopupNet provider — exact port of Laravel FreeFire.php.
@@ -25,10 +26,6 @@ async function conf() {
     'https://api.topupnet.com/api/v1'
   ).replace(/\/+$/, '');
   return { apiKey, baseUrl };
-}
-
-function webhookUrl(): string {
-  return `${env.APP_URL.replace(/\/+$/, '')}/api/webhook/auto-topup`;
 }
 
 async function postOrder(baseUrl: string, apiKey: string, payload: Record<string, unknown>) {
@@ -69,7 +66,7 @@ async function placeOrderViaUniPin(order: any, autoVoucher: { id: number; code: 
     orderid: String(order.id),
     playerid: String(playerId),
     code,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
   const pkg = order.variation?.providerProductId ?? null;
   if (pkg) payload.pacakge = String(pkg);
@@ -111,7 +108,7 @@ export async function placeOrderViaShell(order: any): Promise<void> {
     orderid: String(order.id),
     playerid: String(playerId),
     package: String(pkg),
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
     code: shell.prefix || process.env.SHELL_CODE || 'shells-prefix',
     username: shell.username,
     password: shell.password,
@@ -148,7 +145,7 @@ export async function placeComboVoucherOrder(
     orderid: `${order.id}-${itemIndex}`,
     playerid: String(playerId),
     code: Array.isArray(code) ? code[0] : code,
-    url: webhookUrl(),
+    url: topupWebhookUrl(order.id),
   };
 
   logger.info(`📤 TopupNet Combo order ${order.id}-${itemIndex}`);

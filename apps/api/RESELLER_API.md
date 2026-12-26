@@ -1,0 +1,199 @@
+# MH Game Shop — Reseller API
+
+Connect your own website to MH Game Shop. You keep money in your wallet, your
+website sends orders, and we deliver the top-up or give you the voucher code.
+
+**Base URL:** `https://api.mhgameshop.com/api/v1`
+
+## 1. Getting started
+
+1. Ask us to make your account a **Reseller** account.
+2. Log in at mhgameshop.com and add money: **Add Funds**.
+3. Open **Reseller API** in your profile and create an API key. It is shown only once.
+4. Send the key with every request:
+
+```
+X-API-Key: mhgs_xxxxxxxxxxxxxxxx
+```
+
+Call the API from your **server** only. Anyone who has the key can spend your balance.
+
+Limit: 300 requests per minute per IP address (`429` above that).
+
+## 2. Balance
+
+`GET /balance`
+
+```json
+{ "success": true, "data": { "balance": 1000, "currency": "BDT" } }
+```
+
+## 3. Products
+
+`GET /products` — active packages at **your** price.
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 3,
+      "title": "Free Fire",
+      "type": "topup",
+      "fields": [{ "key": "player_id", "label": "Player ID", "required": true }],
+      "packages": [{ "id": "12", "title": "115 Diamond", "price": 80, "in_stock": true }]
+    }
+  ]
+}
+```
+
+- `packages[].id` is what you send as `package_id`. Treat it as text (`"12"`, `"combo-4"`).
+- `fields` lists what `account_info` must contain. It is empty for vouchers.
+- Prices can change; the `amount` in the order answer is what was charged.
+
+## 4. Place an order
+
+`POST /orders`
+
+| Field | Required | Notes |
+|---|---|---|
+| `reference` | yes | Your own order number, up to 64 characters, unique per order |
+| `package_id` | yes | From `/products` |
+| `account_info` | for top-ups | The keys listed in `fields` |
+| `quantity` | no | Vouchers only, 1–100. Top-ups are always 1 per order |
+
+Top-up:
+
+```json
+{ "reference": "MYSHOP-1001", "package_id": "12", "account_info": { "player_id": "123456789" } }
+```
+
+Voucher:
+
+```json
+{ "reference": "MYSHOP-1002", "package_id": "20", "quantity": 2 }
+```
+
+Answer (`201`):
+
+```json
+{
+  "success": true,
+  "duplicate": false,
+  "data": {
+    "order_id": 555,
+    "reference": "MYSHOP-1002",
+    "status": "completed",
+    "package_id": "20",
+    "product": "UniPin",
+    "package": "80 UC",
+    "quantity": 2,
+    "amount": 200,
+    "account_info": null,
+    "voucher_codes": ["CODE-1", "CODE-2"],
+    "message": null,
+    "created_at": "2026-12-26T08:00:00.000Z"
+  }
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `processing` | Paid, being delivered. Wait for the webhook or check again |
+| `completed` | Delivered. For vouchers the codes are in `voucher_codes` |
+| `cancelled` | Not delivered. The money is returned to your wallet |
+
+A new order can already be `cancelled` in the first answer (for example when the
+last voucher was just sold), so always read `status`.
+
+### Retrying safely
+
+If a request times out, send it again with the **same `reference`**. You get the
+existing order back (`200`, `"duplicate": true`) and are never charged twice.
+Never create a new `reference` for the same customer order.
+
+## 5. Check an order
+
+- `GET /orders/{order_id}`
+- `GET /orders?reference=MYSHOP-1001`
+
+Same `data` as above. If you do not use webhooks, check every 10–30 seconds.
+
+## 6. Webhook
+
+Save an `https://` address on the Reseller API page. When an order becomes
+`completed` or `cancelled` we `POST`:
+
+```json
+{ "event": "order.completed", "data": { "order_id": 555, "reference": "MYSHOP-1001", "status": "completed" } }
+```
+
+`data` is the full order from section 4. Events: `order.completed`,
+`order.cancelled`, and `test` (from the **Send test** button).
+
+- Answer with any `2xx` within 10 seconds. Otherwise we retry after 1, 5, 15, 60,
+  180, 360 and 720 minutes.
+- The same event can arrive more than once. Ignore one you already handled.
+
+**Always check the signature**, otherwise anyone could send you a fake result:
+
+```php
+<?php
+$secret    = 'whsec_...';                       // from the Reseller API page
+$raw       = file_get_contents('php://input');
+$timestamp = $_SERVER['HTTP_X_MHGS_TIMESTAMP'] ?? '';
+$signature = $_SERVER['HTTP_X_MHGS_SIGNATURE'] ?? '';
+
+$expected = hash_hmac('sha256', $timestamp . '.' . $raw, $secret);
+if (!hash_equals($expected, $signature) || abs(time() - (int) $timestamp) > 300) {
+    http_response_code(401);
+    exit;
+}
+
+$event = json_decode($raw, true);
+// find your order by $event['data']['reference'] and update it
+http_response_code(200);
+```
+
+## 7. Errors
+
+```json
+{ "success": false, "message": "Insufficient balance." }
+```
+
+| HTTP | Meaning | What to do |
+|---|---|---|
+| 400 | Broken JSON | Fix the request |
+| 401 | Wrong or missing API key | Check the key |
+| 402 | Not enough balance | Add funds, then send the same `reference` again |
+| 403 | API access is off, or the package is locked | Contact us |
+| 404 | Package or order not found | Refresh `/products` |
+| 409 | This `reference` is being processed right now | Wait a few seconds, send it again |
+| 422 | Missing field, out of stock, wrong quantity | Read `message` |
+| 429 | Too many requests | Slow down |
+| 5xx | Problem on our side | Send the same `reference` again |
+
+On `402`, `403`, `404` and `422` nothing was charged.
+
+## 8. PHP example
+
+```php
+<?php
+$ch = curl_init('https://api.mhgameshop.com/api/v1/orders');
+curl_setopt_array($ch, [
+    CURLOPT_POST           => true,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT        => 60,
+    CURLOPT_HTTPHEADER     => ['Content-Type: application/json', 'X-API-Key: ' . getenv('MHGS_API_KEY')],
+    CURLOPT_POSTFIELDS     => json_encode([
+        'reference'    => 'MYSHOP-1001',
+        'package_id'   => '12',
+        'account_info' => ['player_id' => '123456789'],
+    ]),
+]);
+$result = json_decode(curl_exec($ch), true);
+
+if (!empty($result['success'])) {
+    // $result['data']['status'], $result['data']['voucher_codes']
+}
+```

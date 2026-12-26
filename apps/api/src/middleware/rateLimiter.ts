@@ -28,3 +28,12 @@ export const orderLimiter = rateLimit({
   legacyHeaders: false,
   message,
 });
+
+/** রিসেলার API: 300 / minute / IP — একটা সার্ভার থেকেই সব অর্ডার আসে বলে সীমা বেশি। */
+export const resellerLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message,
+});

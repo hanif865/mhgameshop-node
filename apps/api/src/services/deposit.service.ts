@@ -2,6 +2,7 @@ import { prisma } from '../config/database';
 import { env } from '../config/env';
 import { HttpError } from '../middleware/error';
 import { createPayment } from '../providers/uddoktapay.provider';
+import { lockTransactionId } from '../utils/paymentLock';
 import { newDeposit } from './notification.service';
 import { fireAddFundsForDeposit } from './facebook.service';
 
@@ -36,32 +37,38 @@ export async function initiateDeposit(
   return { deposit_id: deposit.id, redirect_url: paymentUrl };
 }
 
+/** ডিপোজিট একবারই ক্রেডিট করে। এই কলেই হলে true, আগেই হয়ে গিয়ে থাকলে false। */
 export async function completeDeposit(
   depositId: number,
   paymentMethod: string,
   transactionId: string,
-): Promise<void> {
+): Promise<boolean> {
   const deposit = await prisma.deposit.findUnique({
     where: { id: depositId },
     include: { user: true },
   });
   if (!deposit) throw new HttpError(404, 'Deposit not found.');
-  if (deposit.status === 'paid') return; // already processed
 
-  // Guard against a replayed transaction id.
-  const dup = await prisma.transaction.findFirst({ where: { transactionId } });
-  if (dup) return;
+  const credited = await prisma.$transaction(async (tx) => {
+    await lockTransactionId(tx, transactionId);
+    // Guard against a replayed transaction id.
+    const dup = await tx.transaction.findFirst({
+      where: { transactionId: { equals: transactionId, mode: 'insensitive' } },
+    });
+    if (dup) return false;
 
-  await prisma.$transaction([
-    prisma.deposit.update({
-      where: { id: deposit.id },
+    // webhook ও callback একসাথে এলেও একটাই জিতবে।
+    const claim = await tx.deposit.updateMany({
+      where: { id: deposit.id, status: { not: 'paid' } },
       data: { status: 'paid', paymentMethod, transactionId },
-    }),
-    prisma.user.update({
+    });
+    if (claim.count === 0) return false;
+
+    await tx.user.update({
       where: { id: deposit.userId },
       data: { balance: { increment: deposit.amount } },
-    }),
-    prisma.transaction.create({
+    });
+    await tx.transaction.create({
       data: {
         userId: deposit.userId,
         trxType: 'debit',
@@ -70,8 +77,10 @@ export async function completeDeposit(
         transactionId,
         remarks: `Deposit via ${paymentMethod}`,
       },
-    }),
-  ]);
+    });
+    return true;
+  });
+  if (!credited) return false;
 
   await newDeposit({ ...deposit, paymentMethod });
 
@@ -79,4 +88,5 @@ export async function completeDeposit(
   // ওয়ালেট-ফান্ডেড অর্ডারে Purchase আলাদা করে ফায়ার হয়, তাই ডিপোজিটকে Purchase
   // ধরলে ডাবল-কাউন্ট হত। fire-and-forget — ডিপোজিট-ফ্লো কখনো আটকাবে না।
   void fireAddFundsForDeposit(deposit).catch(() => {});
+  return true;
 }

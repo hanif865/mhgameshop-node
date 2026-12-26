@@ -1,7 +1,7 @@
 import { prisma } from '../config/database';
 import { logger } from '../utils/logger';
 import { placeComboVoucherOrder } from '../providers/topup';
-import { cancelOrder } from './order.service';
+import { refundOrder } from './order.service';
 import { tryPoolTopup, restorePoolCodes } from './pool.service';
 import { emitOrderStatus } from '../realtime';
 
@@ -126,7 +126,17 @@ export async function maybeFinalize(orderId: number): Promise<void> {
  */
 export async function cancelAndRefund(orderId: number): Promise<void> {
   const order = await prisma.order.findUnique({ where: { id: orderId } });
-  if (!order || order.status === 'cancelled') return;
+  if (!order) return;
+  // দুটো সাব-আইটেম একসাথে ব্যর্থ হলেও একবারই রিফান্ড; বাতিল আর রিফান্ড একসাথে হয়।
+  const cancelled = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.order.updateMany({
+      where: { id: orderId, status: { not: 'cancelled' } },
+      data: { status: 'cancelled' },
+    });
+    if (count > 0) await refundOrder(tx, order);
+    return count > 0;
+  });
+  if (!cancelled) return;
 
   // পুল থেকে নেওয়া কোড থাকলে সেগুলো ফেরত দিই
   await restorePoolCodes(orderId);
@@ -137,8 +147,6 @@ export async function cancelAndRefund(orderId: number): Promise<void> {
     data: { status: 'available', orderId: null },
   });
 
-  await prisma.order.update({ where: { id: orderId }, data: { status: 'cancelled' } });
-  await cancelOrder(order);
   await emitOrderStatus(orderId);
   logger.warn(`⚠️ Combo order ${orderId} cancelled & refunded`);
 }
