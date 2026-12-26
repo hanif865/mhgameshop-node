@@ -1,5 +1,7 @@
 # MH Game Shop — Reseller API
 
+<!-- The same guide is shown to resellers in apps/web/components/user/ResellerDocs.tsx; change both. -->
+
 Connect your own website to MH Game Shop. You keep money in your wallet, your
 website sends orders, and we deliver the top-up or give you the voucher code.
 

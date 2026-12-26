@@ -8,6 +8,7 @@ import { useAuth } from '@/lib/auth';
 import { API_URL } from '@/lib/config';
 import { money } from '@/lib/format';
 import { useToast } from '@/components/ui/Toast';
+import { ResellerDocs } from '@/components/user/ResellerDocs';
 
 interface Config {
   key_hint: string | null;
@@ -18,36 +19,6 @@ interface Config {
 }
 
 const BASE = `${API_URL}/api/v1`;
-
-const ENDPOINTS = [
-  ['GET', '/balance', 'Your wallet balance'],
-  ['GET', '/products', 'Packages, your prices and required fields'],
-  ['POST', '/orders', 'Place an order (paid from your wallet)'],
-  ['GET', '/orders/{order_id}', 'Order status and voucher codes'],
-  ['GET', '/orders?reference={reference}', 'Find an order by your own order number'],
-];
-
-const TOPUP_EXAMPLE = `curl -X POST ${BASE}/orders \\
-  -H "X-API-Key: YOUR_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "reference": "MYSHOP-1001",
-    "package_id": "12",
-    "account_info": { "player_id": "123456789" }
-  }'`;
-
-const RESULT_EXAMPLE = `{
-  "success": true,
-  "duplicate": false,
-  "data": {
-    "order_id": 555,
-    "reference": "MYSHOP-1001",
-    "status": "processing",
-    "amount": 80,
-    "voucher_codes": [],
-    "message": null
-  }
-}`;
 
 function CopyField({ label, value }: { label: string; value: string }) {
   const toast = useToast();
@@ -73,14 +44,6 @@ function CopyField({ label, value }: { label: string; value: string }) {
         </button>
       </span>
     </label>
-  );
-}
-
-function Code({ children }: { children: string }) {
-  return (
-    <pre tabIndex={0} className="overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs leading-relaxed text-slate-100">
-      <code>{children}</code>
-    </pre>
   );
 }
 
@@ -170,7 +133,8 @@ export default function ResellerApiPage() {
       <div>
         <h1 className="text-xl font-extrabold text-slate-800">Reseller API</h1>
         <p className="text-sm text-slate-500">
-          Connect your own website. Orders are paid from your wallet and delivered automatically.
+          Connect your own website. Orders are paid from your wallet and delivered automatically.{' '}
+          <a href="#docs" className="font-semibold text-primary-dark underline">Read the documentation</a>
         </p>
       </div>
 
@@ -293,41 +257,7 @@ export default function ResellerApiPage() {
         )}
       </section>
 
-      <section className="card space-y-4 p-5">
-        <h2 className="font-bold text-slate-800">How to use</h2>
-        <p className="text-sm text-slate-600">
-          Send your key in the <code className="font-semibold">X-API-Key</code> header with every request.
-        </p>
-        <ul className="space-y-2 text-sm">
-          {ENDPOINTS.map(([method, path, about]) => (
-            <li key={path + method} className="rounded-xl bg-slate-50 p-3">
-              <code className="break-all font-semibold text-slate-800">
-                {method} {path}
-              </code>
-              <p className="text-slate-500">{about}</p>
-            </li>
-          ))}
-        </ul>
-        <h3 className="text-sm font-semibold text-slate-700">Place a top-up order</h3>
-        <Code>{TOPUP_EXAMPLE}</Code>
-        <h3 className="text-sm font-semibold text-slate-700">Answer</h3>
-        <Code>{RESULT_EXAMPLE}</Code>
-        <ul className="list-disc space-y-1 pl-5 text-sm text-slate-600">
-          <li>
-            <b>reference</b> is your own order number. Sending the same one again never charges you twice, so
-            it is safe to retry after a timeout.
-          </li>
-          <li>
-            <b>status</b> is processing, completed or cancelled. An order we could not deliver is cancelled
-            and refunded to your wallet.
-          </li>
-          <li>For voucher packages leave out account_info; the codes arrive in voucher_codes.</li>
-          <li>
-            Verify webhooks: X-MHGS-Signature is the HMAC-SHA256 (hex) of X-MHGS-Timestamp + &quot;.&quot; +
-            the raw body, using your webhook secret.
-          </li>
-        </ul>
-      </section>
+      <ResellerDocs />
     </div>
   );
 }
