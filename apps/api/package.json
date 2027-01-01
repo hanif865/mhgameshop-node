@@ -12,7 +12,7 @@
     "db:generate": "npm run db:generate -w @mhgs/database",
     "lint": "eslint \"src/**/*.ts\"",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/services/reseller.test.ts"
+    "test": "tsx --test --test-concurrency=1 src/services/reseller.test.ts src/services/netlipay.test.ts"
   },
   "dependencies": {
     "@mhgs/database": "*",

@@ -12,7 +12,8 @@ const router = Router();
 
 const createSchema = z.object({
   variation_id: z.string().min(1),
-  payment_method: z.enum(['wallet', 'uddoktapay']),
+  // instant = অ্যাডমিন যে গেটওয়ে চালু রেখেছে। পুরনো অ্যাপ 'uddoktapay' পাঠায় — একই মানে।
+  payment_method: z.enum(['wallet', 'instant', 'uddoktapay']),
   account_info: z.record(z.string()).nullable().optional(),
   quantity: z.coerce.number().int().min(1).max(100).optional(),
   idempotency_key: z.string().min(8).max(64),
@@ -44,7 +45,7 @@ router.post(
     const result = await addOrder({
       userId: req.userId!,
       variationId: body.variation_id,
-      paymentMethod: body.payment_method,
+      paymentMethod: body.payment_method === 'wallet' ? 'wallet' : 'instant',
       accountInfo: body.account_info ?? null,
       quantity: body.quantity,
       // Facebook CAPI ম্যাচ-সিগন্যাল — req থেকে তুলে রাখি (গেটওয়ে ফেরার পথে req

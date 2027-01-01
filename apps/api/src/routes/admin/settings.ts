@@ -4,6 +4,8 @@ import { prisma } from '../../config/database';
 import { asyncHandler, HttpError } from '../../middleware/error';
 import { ok } from '../../utils/response';
 import { clearSettingsCache } from '../../utils/settings';
+import { PAYMENT_GATEWAYS } from '../../providers/payment';
+import { missingNetliPaySettings } from '../../providers/netlipay.provider';
 import { uploader, relPath } from '../../config/upload';
 
 const router = Router();
@@ -43,6 +45,24 @@ router.get(
   }),
 );
 
+/** অচল গেটওয়ে চালু করলে চেকআউট বন্ধ হয়ে যেত, তাই সেভ করার আগেই আটকাই। */
+async function assertGatewayReady(payload: Record<string, unknown>) {
+  const rows = await prisma.setting.findMany();
+  const next: Record<string, string> = {};
+  for (const r of rows) next[r.key] = r.value ?? '';
+  for (const [k, v] of Object.entries(payload)) next[k] = v === null ? '' : String(v);
+
+  const gateway = next.payment_gateway;
+  if (gateway && !(PAYMENT_GATEWAYS as readonly string[]).includes(gateway)) {
+    throw new HttpError(422, `Unknown payment gateway: ${gateway}`);
+  }
+  if (gateway !== 'netlipay') return;
+  const missing = missingNetliPaySettings(next);
+  if (missing.length) {
+    throw new HttpError(422, `NetliPay চালু করতে এগুলো ঠিক করে দিন: ${missing.join(', ')}`);
+  }
+}
+
 // PUT /api/admin/settings — bulk upsert { key: value, ... }.
 const schema = z.record(z.union([z.string(), z.number(), z.boolean(), z.null()]));
 
@@ -50,6 +70,7 @@ router.put(
   '/',
   asyncHandler(async (req, res) => {
     const payload = schema.parse(req.body);
+    await assertGatewayReady(payload);
     const entries = Object.entries(payload);
 
     await prisma.$transaction(

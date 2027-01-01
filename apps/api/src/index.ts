@@ -12,6 +12,7 @@ import { initSocket } from './config/socket';
 import { logger } from './utils/logger';
 import { generalLimiter } from './middleware/rateLimiter';
 import { errorHandler, notFound } from './middleware/error';
+import { jsonBody } from './middleware/jsonBody';
 import { configurePassport, passport } from './config/passport';
 import { ensureSpinTable } from './services/spin.service';
 import { ensureTelegramDiscountColumn, ensureSpecialProductColumns } from './services/order.service';
@@ -45,7 +46,7 @@ app.use(
   }),
 );
 app.use(compression());
-app.use(express.json({ limit: '2mb' }));
+app.use(jsonBody);
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 

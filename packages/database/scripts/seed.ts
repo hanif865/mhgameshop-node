@@ -17,6 +17,7 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   notice_content: '',
   notice_background_color: '#16a34a',
   notice_font_color: '#ffffff',
+  payment_gateway: 'uddoktapay',
   uddoktapay_enabled: '0',
   uddoktapay_api_url: '',
   enable_auto_topup: '0',

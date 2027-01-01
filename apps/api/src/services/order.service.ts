@@ -3,7 +3,6 @@ import { gs } from '../utils/settings';
 import { levelFor } from '../utils/levels';
 import { strRandom, money } from '../utils/helpers';
 import { HttpError } from '../middleware/error';
-import { env } from '../config/env';
 import { logger } from '../utils/logger';
 import { placeOrder, activeGateway } from '../providers/topup';
 import { placeLikeOrder } from '../providers/like';
@@ -14,7 +13,7 @@ import {
 } from './like-subscription.service';
 import { topupToUid, indoTopup, buyUcCodes } from '../providers/ucbot.provider';
 import { tryPoolTopup, tryPoolVoucherSale, poolStockFor } from './pool.service';
-import { createPayment } from '../providers/uddoktapay.provider';
+import { activePaymentGateway, startPayment, type PaymentGateway } from '../providers/payment';
 import { lockTransactionId } from '../utils/paymentLock';
 import { newOrder } from './notification.service';
 import { holdOrder } from './order-hold.service';
@@ -171,7 +170,7 @@ async function assertProductUnlocked(
 export interface AddOrderInput {
   userId: number;
   variationId: string; // numeric id or "combo-{id}"
-  paymentMethod: 'wallet' | 'uddoktapay';
+  paymentMethod: 'wallet' | 'instant'; // instant = অ্যাডমিনের বাছা গেটওয়ে
   accountInfo: Record<string, string> | null;
   quantity?: number;
   source?: 'web' | 'telegram' | 'api';
@@ -183,6 +182,10 @@ export interface AddOrderInput {
   // Facebook CAPI ম্যাচ-সিগন্যাল — অর্ডার তৈরির সময় ধরা (ঐচ্ছিক; বট-অর্ডারে থাকে না)।
   tracking?: FbTracking | null;
 }
+
+type ResolvedOrderInput = Omit<Required<AddOrderInput>, 'paymentMethod'> & {
+  paymentMethod: 'wallet' | PaymentGateway;
+};
 
 export interface AddOrderResult {
   order_id: number;
@@ -203,16 +206,24 @@ export async function addOrder(input: AddOrderInput): Promise<AddOrderResult> {
   // নির্দিষ্ট UID-গুলোর মাসে-একবার লিমিট (normal + combo — dispatch-এর আগেই চেক)
   await assertUidTopupAllowed(input.accountInfo);
 
-  if (input.variationId.startsWith('combo-')) {
-    return addComboOrder({ ...input, quantity, source, tracking, onCreated, deferPayment });
-  }
-  return addNormalOrder({ ...input, quantity, source, tracking, onCreated, deferPayment });
+  const paymentMethod = input.paymentMethod === 'wallet' ? 'wallet' : await activePaymentGateway();
+  const order: ResolvedOrderInput = {
+    ...input,
+    paymentMethod,
+    quantity,
+    source,
+    tracking,
+    onCreated,
+    deferPayment,
+  };
+
+  return input.variationId.startsWith('combo-') ? addComboOrder(order) : addNormalOrder(order);
 }
 
 // ---------------------------------------------------------------------------
 // Normal order
 // ---------------------------------------------------------------------------
-async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderResult> {
+async function addNormalOrder(input: ResolvedOrderInput): Promise<AddOrderResult> {
   const variationId = Number(input.variationId);
   if (!Number.isInteger(variationId)) throw new HttpError(422, 'Invalid variation.');
 
@@ -283,7 +294,7 @@ async function addNormalOrder(input: Required<AddOrderInput>): Promise<AddOrderR
 // ---------------------------------------------------------------------------
 // Combo order
 // ---------------------------------------------------------------------------
-async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderResult> {
+async function addComboOrder(input: ResolvedOrderInput): Promise<AddOrderResult> {
   const comboId = Number(input.variationId.replace('combo-', ''));
   if (!Number.isInteger(comboId)) throw new HttpError(422, 'Invalid combo package.');
 
@@ -338,24 +349,19 @@ async function addComboOrder(input: Required<AddOrderInput>): Promise<AddOrderRe
 // ---------------------------------------------------------------------------
 async function finalizePayment(
   order: any,
-  paymentMethod: string,
+  paymentMethod: 'wallet' | PaymentGateway,
 ): Promise<AddOrderResult> {
   if (paymentMethod === 'wallet') {
     await payOrdersWithWallet([order.id]);
     return { order_id: order.id };
   }
 
-  // Gateway (UddoktaPay)
-  const paymentUrl = await createPayment({
-    full_name: order.user?.name ?? 'Customer',
-    email: order.user?.email ?? 'customer@email.com',
+  const paymentUrl = await startPayment(paymentMethod, {
+    kind: 'order',
+    id: order.id,
     amount: order.amount,
-    metadata: { order_id: order.id, track_id: order.trackId, kind: 'order' },
-    // Must be on the UddoktaPay-licensed domain (mhgameshop.com); Caddy proxies
-    // /uddoktapay* to the API.
-    redirect_url: `${env.WEB_URL}/uddoktapay/callback`,
-    cancel_url: `${env.WEB_URL}/user/orders?status=cancelled`,
-    webhook_url: `${env.WEB_URL}/uddoktapay`,
+    user: order.user,
+    trackId: order.trackId,
   });
 
   return { order_id: order.id, redirect_url: paymentUrl };

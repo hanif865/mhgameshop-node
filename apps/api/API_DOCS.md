@@ -360,7 +360,7 @@ Use to confirm a Free Fire account before ordering (show `nickname` for confirma
 | Field | Rules |
 |-------|-------|
 | `variation_id` | **required** string. A variation id (`"10"`) **or** a combo package as `"combo-<id>"`. |
-| `payment_method` | **required** — `"wallet"` or `"uddoktapay"`. |
+| `payment_method` | **required** — `"wallet"` or `"instant"` (the gateway the admin has selected; `"uddoktapay"` is still accepted and means the same). |
 | `account_info` | object of string→string (keys match the product's `formFields`; e.g. `{ "player_id": "…" }`). Nullable for products that need no input (e.g. plain vouchers). |
 | `quantity` | optional int **1–100** (default 1). |
 | `idempotency_key` | **required**, **8–64** chars, unique per attempt. Prevents double-charge. |
@@ -368,7 +368,7 @@ Use to confirm a Free Fire account before ordering (show `nickname` for confirma
 
 **Response — NOTE: not the standard envelope.** Fields are top-level:
 - Wallet paid → **201** `{ "success": true, "order_id": 555 }`
-- UddoktaPay → **201** `{ "success": true, "order_id": 555, "redirect_url": "https://pay..." }`
+- Instant → **201** `{ "success": true, "order_id": 555, "redirect_url": "https://pay..." }`
   Open `redirect_url` in an in-app browser / WebView; the server is called back on payment.
 
 **Errors:**

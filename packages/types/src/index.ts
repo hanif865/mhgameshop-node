@@ -15,7 +15,7 @@ export type OrderStatus =
 export type StockStatus = 'available' | 'sold';
 export type TrxType = 'credit' | 'debit';
 export type Role = 'user' | 'admin' | 'reseller';
-export type PaymentMethod = 'wallet' | 'uddoktapay';
+export type PaymentMethod = 'wallet' | 'instant';
 
 /** Uniform API envelope returned by every endpoint. */
 export interface ApiResponse<T = unknown> {

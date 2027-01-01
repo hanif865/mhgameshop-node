@@ -11,7 +11,7 @@ const initiateSchema = z.object({
   amount: z.coerce.number().positive().min(10).max(1_000_000),
 });
 
-// POST /api/deposits/initiate — start an UddoktaPay add-funds payment.
+// POST /api/deposits/initiate — start an add-funds payment on the active gateway.
 router.post(
   '/initiate',
   requireAuth,

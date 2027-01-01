@@ -4,8 +4,13 @@ import { env } from '../config/env';
 import { asyncHandler } from '../middleware/error';
 import { logger } from '../utils/logger';
 import { verifyPayment } from '../providers/uddoktapay.provider';
+import {
+  isNetliPaySignature,
+  verifyPayment as verifyNetliPayment,
+} from '../providers/netlipay.provider';
 import { completeOrder } from '../services/order.service';
 import { completeDeposit } from '../services/deposit.service';
+import { settleNetliPayment } from '../services/netlipay.service';
 import { maybeFinalize } from '../services/combo-order.service';
 import { holdOrder } from '../services/order-hold.service';
 import { markPoolCodesInvalid } from '../services/pool.service';
@@ -74,6 +79,18 @@ router.post(
   }),
 );
 
+/** পেমেন্ট সফল হওয়া অর্ডারের কাস্টমার কোন পেজে ফিরবে। */
+async function paidOrderUrl(orderId: number): Promise<string> {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { product: true },
+  });
+  const dest = order?.product?.type === 'voucher' ? 'codes' : 'orders';
+  // ফেরত-পেজে order_id দিই — সেখানে ব্রাউজার Purchase একই event_id-তে ফায়ার
+  // হবে, সার্ভার CAPI Purchase-এর সাথে Facebook dedup করবে।
+  return `${env.WEB_URL}/user/${dest}?status=success&fb_purchase=${orderId}`;
+}
+
 // ---------------------------------------------------------------------------
 // GET/POST /api/webhook/uddoktapay/callback — user redirect after payment.
 // This is the primary completion path: verify, settle, then redirect to the web app.
@@ -90,18 +107,7 @@ async function handleCallback(req: Request, res: any) {
       v.transaction_id ?? String(invoiceId),
     );
     if (kind === 'deposit') return res.redirect(`${env.WEB_URL}/user/add-funds?status=success`);
-    if (kind === 'order') {
-      const order = meta.order_id
-        ? await prisma.order.findUnique({
-            where: { id: Number(meta.order_id) },
-            include: { product: true },
-          })
-        : null;
-      const dest = order?.product?.type === 'voucher' ? 'codes' : 'orders';
-      // ফেরত-পেজে order_id দিই — সেখানে ব্রাউজার Purchase একই event_id-তে ফায়ার
-      // হবে, সার্ভার CAPI Purchase-এর সাথে Facebook dedup করবে।
-      return res.redirect(`${env.WEB_URL}/user/${dest}?status=success&fb_purchase=${meta.order_id}`);
-    }
+    if (kind === 'order') return res.redirect(await paidOrderUrl(Number(meta.order_id)));
     return res.redirect(`${env.WEB_URL}/user/orders?status=success`);
   } catch (e) {
     logger.error(`UddoktaPay callback error: ${(e as Error).message}`);
@@ -110,6 +116,48 @@ async function handleCallback(req: Request, res: any) {
 }
 router.get('/uddoktapay/callback', asyncHandler(handleCallback));
 router.post('/uddoktapay/callback', asyncHandler(handleCallback));
+
+// ---------------------------------------------------------------------------
+// POST /api/webhook/netlipay — সই করা webhook। এখানেই অর্ডার/ডিপোজিট সম্পন্ন হয়,
+// কাস্টমার ব্রাউজার বন্ধ করে দিলেও।
+// ---------------------------------------------------------------------------
+router.post(
+  '/netlipay',
+  asyncHandler(async (req, res) => {
+    if (!(await isNetliPaySignature(req.rawBody, req.get('X-NetliPay-Signature') ?? ''))) {
+      logger.warn('⛔ NetliPay webhook refused (bad signature) — Webhook Secret ঠিক আছে তো?');
+      return res.status(401).json({ success: false, message: 'Invalid signature.' });
+    }
+    logger.info(`📩 NetliPay ${req.body?.event}: ${req.body?.order_id}`);
+    if (req.body?.event === 'payment.completed') await settleNetliPayment(req.body);
+    return res.json({ success: true });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// GET /api/webhook/netlipay/callback — পেমেন্ট শেষে কাস্টমার এখানে ফেরে।
+// URL-এর status যে কেউ লিখতে পারে, তাই NetliPay থেকে আসল অবস্থা জেনে নিই।
+// ---------------------------------------------------------------------------
+router.get(
+  '/netlipay/callback',
+  asyncHandler(async (req, res) => {
+    const failed = `${env.WEB_URL}/user/orders?status=failed`;
+    try {
+      const settled = await settleNetliPayment(
+        await verifyNetliPayment(String(req.query.payment_id ?? '')),
+      );
+      if (!settled) return res.redirect(failed);
+      if (settled.kind === 'deposit') {
+        return res.redirect(`${env.WEB_URL}/user/add-funds?status=success`);
+      }
+      if (settled.kind === 'wallet') return res.redirect(`${env.WEB_URL}/user/transactions`);
+      return res.redirect(await paidOrderUrl(settled.id));
+    } catch (e) {
+      logger.error(`NetliPay callback error: ${(e as Error).message}`);
+      return res.redirect(failed);
+    }
+  }),
+);
 
 // ---------------------------------------------------------------------------
 // POST /api/webhook/auto-topup/:signature — টপআপ প্রোভাইডারের ডেলিভারি ফলাফল।

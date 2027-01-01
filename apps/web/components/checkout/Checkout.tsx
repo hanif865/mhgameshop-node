@@ -79,7 +79,7 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
   const [quantity, setQuantity] = useState(1);
   const [nickname, setNickname] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
-  const [payment, setPayment] = useState<'wallet' | 'uddoktapay'>('uddoktapay');
+  const [payment, setPayment] = useState<'wallet' | 'instant'>('instant');
   const [submitting, setSubmitting] = useState(false);
   const [saved, setSaved] = useState<{ player_id: string; nickname: string | null }[]>([]);
   const [uidHistory, setUidHistory] = useState<string[]>([]);
@@ -549,8 +549,8 @@ export function Checkout({ product }: { product: CheckoutProduct }) {
                 />
               )}
               <PaymentTile
-                active={payment === 'uddoktapay'}
-                onClick={() => setPayment('uddoktapay')}
+                active={payment === 'instant'}
+                onClick={() => setPayment('instant')}
                 icon={<Zap />}
                 image={instantImage}
                 title="Instant Pay"
